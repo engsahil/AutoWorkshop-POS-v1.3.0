@@ -1,0 +1,244 @@
+/* =========================================================================
+   Servixa — additive styles only (v1.1.3 paired stock, v1.2.0 item-wise sales).
+   Nothing here overrides the existing palette, typography or layout; these
+   classes support the new sales summary, product picker, paired stock labels,
+   invoice line expansion and the optional winter animation.
+   ========================================================================= */
+
+/* ---------------------- dashboard: today / week / month ------------------- */
+.period-summary {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  border-top: 1px solid var(--border);
+}
+.period-cell {
+  padding: 14px 18px 15px;
+  border-left: 1px solid var(--border);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+}
+.period-cell:first-child { border-left: 0; }
+.period-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.period-label {
+  font-size: 10.4px; text-transform: uppercase; letter-spacing: 0.07em;
+  font-weight: 800; color: var(--bronze-600);
+}
+.period-count { font-size: 10px; color: var(--muted-soft); font-weight: 650; white-space: nowrap; }
+.period-net {
+  font-family: var(--font-mono); font-size: 21px; font-weight: 600;
+  letter-spacing: -0.03em; color: var(--brown-800); line-height: 1.15;
+}
+.period-net .cur { font-size: 11px; font-weight: 600; color: var(--muted); margin-right: 4px; letter-spacing: 0; }
+.period-rows { display: flex; flex-direction: column; gap: 3px; }
+.period-rows > div { display: flex; align-items: center; justify-content: space-between; gap: 10px; font-size: 11.3px; color: var(--muted); }
+.period-rows b { color: var(--text-soft); font-weight: 600; font-size: 11.3px; }
+.period-range { font-size: 9.8px; color: var(--muted-soft); margin-top: 2px; }
+
+/* item-wise rows inside each period cell (v1.2.0): every spare part and
+   service sold in the window, with type, quantity, unit price and total. */
+.period-items { margin-top: 2px; display: flex; flex-direction: column; gap: 5px; min-width: 0; }
+.period-items-head {
+  display: flex; align-items: center; justify-content: space-between; gap: 8px;
+  font-size: 9.8px; text-transform: uppercase; letter-spacing: 0.06em;
+  font-weight: 750; color: var(--muted-soft);
+}
+.period-items-list {
+  display: flex; flex-direction: column; gap: 6px;
+  max-height: 190px; overflow-y: auto; min-width: 0;
+}
+.period-item {
+  border-top: 1px solid var(--border); padding-top: 5px;
+  display: flex; flex-direction: column; gap: 1px; min-width: 0;
+}
+.period-item:first-child { border-top: 0; padding-top: 0; }
+.pi-row { display: flex; align-items: baseline; justify-content: space-between; gap: 10px; min-width: 0; }
+.pi-name { font-size: 11.3px; font-weight: 650; color: var(--text-soft); min-width: 0; }
+.pi-row b { color: var(--text-soft); font-weight: 600; font-size: 11.3px; white-space: nowrap; }
+.pi-sub { display: flex; align-items: center; justify-content: space-between; gap: 10px; font-size: 10px; color: var(--muted); }
+.pi-type {
+  text-transform: uppercase; letter-spacing: 0.05em; font-size: 8.8px;
+  font-weight: 750; color: var(--bronze-600); white-space: nowrap;
+}
+.pi-refs { font-size: 9.3px; color: var(--muted-soft); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.pi-empty { font-size: 10px; color: var(--muted-soft); }
+
+@media (max-width: 760px) {
+  .period-summary { grid-template-columns: 1fr; }
+  .period-cell { border-left: 0; border-top: 1px solid var(--border); }
+  .period-cell:first-child { border-top: 0; }
+}
+
+/* ------------------------------ product search ---------------------------- */
+.product-search { position: relative; min-width: 0; }
+.product-search .input-icon { width: 100%; }
+.product-search .input { width: 100%; }
+.product-search-pop {
+  position: absolute; z-index: 42; left: 0; right: 0; top: calc(100% + 5px);
+  background: var(--cream-0); border: 1px solid var(--border-strong);
+  border-radius: var(--radius); box-shadow: var(--shadow-md); overflow: hidden;
+}
+.product-search-row {
+  display: flex; align-items: center; gap: 10px; width: 100%;
+  padding: 8px 11px; background: transparent; border: 0; border-bottom: 1px solid var(--border);
+  text-align: left; cursor: pointer; font-family: inherit;
+}
+.product-search-row:last-of-type { border-bottom: 0; }
+.product-search-row.active, .product-search-row:hover { background: var(--cream-100); }
+.product-search-row .ps-name { display: block; font-size: 12.2px; font-weight: 650; color: var(--text); }
+.product-search-row .ps-meta { display: block; font-size: 10px; color: var(--muted); margin-top: 1px; }
+.product-search-row .ps-side { text-align: right; flex: none; display: flex; flex-direction: column; gap: 1px; }
+.product-search-row .ps-price { font-size: 11.5px; font-weight: 600; color: var(--text-soft); }
+.product-search-row .ps-stock { font-size: 9.8px; color: var(--muted-soft); }
+.product-search-empty {
+  display: flex; align-items: flex-start; gap: 8px; padding: 14px 12px;
+  font-size: 11.6px; color: var(--muted); line-height: 1.5;
+}
+.product-search-empty svg { flex: none; margin-top: 1px; color: var(--bronze-400); }
+.product-search-foot {
+  display: flex; align-items: center; gap: 12px; padding: 6px 11px;
+  border-top: 1px solid var(--border); background: var(--cream-50);
+  font-size: 9.6px; color: var(--muted-soft);
+}
+.product-search-foot .grow { flex: 1; }
+
+/* -------------------------- paired inventory pieces ----------------------- */
+.piece-select { width: 88px; height: 28px; font-size: 11px; }
+.pair-badge {
+  display: inline-flex; align-items: center; gap: 4px; font-size: 9.6px; font-weight: 700;
+  padding: 1px 6px; border-radius: var(--radius-pill);
+  background: var(--info-bg); color: var(--info); border: 1px solid var(--info-border);
+}
+.stock-pair { font-size: 10.4px; color: var(--muted); margin-top: 2px; line-height: 1.4; }
+
+/* ------------------------- invoice line expansion ------------------------- */
+.invoice-expand-btn {
+  display: inline-flex; align-items: center; gap: 5px; font-size: 10.5px; font-weight: 700;
+  color: var(--bronze-600); background: none; border: 0; padding: 0; cursor: pointer;
+}
+.invoice-expand-btn:hover { color: var(--brown-800); text-decoration: underline; }
+.invoice-lines-row > td { background: var(--cream-50); padding: 0 !important; }
+.invoice-lines-inner { padding: 10px 16px 12px; }
+.invoice-lines-inner .table { background: transparent; }
+.line-piece { font-size: 9.6px; font-weight: 700; color: var(--info); text-transform: uppercase; letter-spacing: 0.05em; }
+
+/* ------------------------------ winter snowman ---------------------------- */
+.snowman-scene {
+  position: fixed;
+  right: 14px;
+  bottom: 12px;
+  width: 118px;
+  height: 132px;
+  pointer-events: none;
+  z-index: 24;
+  user-select: none;
+}
+.snowman-scene svg { width: 100%; height: 100%; overflow: visible; }
+.snowman-wave { transform-origin: 78px 62px; animation: snow-wave 4.6s ease-in-out infinite; }
+.snowman-body { transform-origin: 58px 108px; animation: snow-breathe 5.4s ease-in-out infinite; }
+.snowman-blink { transform-origin: 52px 52px; animation: snow-blink 5.8s steps(1, end) infinite; }
+.snow-flake { animation: snow-drift 7s linear infinite; opacity: 0.85; }
+.snow-flake:nth-child(2) { animation-duration: 9s; animation-delay: -2s; }
+.snow-flake:nth-child(3) { animation-duration: 6.2s; animation-delay: -4s; }
+.snow-flake:nth-child(4) { animation-duration: 8.4s; animation-delay: -1s; }
+.snow-flake:nth-child(5) { animation-duration: 10.5s; animation-delay: -6s; }
+
+@keyframes snow-wave {
+  0%, 62%, 100% { transform: rotate(0deg); }
+  70% { transform: rotate(-16deg); }
+  76% { transform: rotate(6deg); }
+  82% { transform: rotate(-11deg); }
+  88% { transform: rotate(2deg); }
+}
+@keyframes snow-breathe {
+  0%, 100% { transform: translateY(0) scale(1); }
+  50% { transform: translateY(-1.4px) scale(1.006); }
+}
+@keyframes snow-blink {
+  0%, 92%, 100% { transform: scaleY(1); }
+  94%, 97% { transform: scaleY(0.12); }
+}
+@keyframes snow-drift {
+  0% { transform: translate(0, -4px); opacity: 0; }
+  15% { opacity: 0.9; }
+  100% { transform: translate(-7px, 22px); opacity: 0; }
+}
+
+@media (max-width: 1200px), (max-height: 720px) {
+  .snowman-scene { display: none; }
+}
+@media print {
+  .snowman-scene { display: none !important; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .snowman-wave, .snowman-body, .snowman-blink, .snow-flake { animation: none !important; }
+}
+
+/* -------------------------- analytics item table -------------------------- */
+.table th.sortable { cursor: pointer; user-select: none; }
+.table th.sortable:hover { color: var(--text-soft); }
+.table th .sort-caret { margin-left: 4px; font-size: 9px; opacity: 0.65; }
+.analytics-search { min-width: 190px; max-width: 280px; flex: 1; }
+
+/* ------------------------------ report extras ----------------------------- */
+.report-kpis {
+  display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+  border-top: 1px solid var(--border); gap: 1px; background: var(--border);
+}
+.report-kpi { background: var(--cream-0); padding: 12px 15px; }
+.report-kpi .lbl { font-size: 10px; text-transform: uppercase; letter-spacing: 0.07em; color: var(--muted-soft); font-weight: 800; }
+.report-kpi .val { font-family: var(--font-mono); font-size: 16px; font-weight: 600; margin-top: 3px; color: var(--brown-800); }
+.report-kpi .hint { font-size: 9.8px; color: var(--muted-soft); margin-top: 2px; }
+
+/* ------------------------------ settings extras --------------------------- */
+.toggle-note { font-size: 10.8px; color: var(--muted); line-height: 1.55; margin-top: 4px; }
+.legacy-summary { display: flex; gap: 8px; flex-wrap: wrap; margin: 6px 0; }
+
+/* --------------------------- settings: safety rows ------------------------- */
+.safety-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  padding: 10px 12px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--card);
+}
+.safety-row + .safety-row { margin-top: 2px; }
+@media (max-width: 640px) {
+  .safety-row { align-items: flex-start; }
+}
+
+/* --------------------------- product search paging ------------------------ */
+.product-search-more {
+  display: block; width: 100%; padding: 7px 11px; border: 0;
+  border-top: 1px solid var(--border); background: var(--cream-25);
+  font-family: inherit; font-size: 10.4px; font-weight: 650; color: var(--bronze-600);
+  text-align: center; cursor: pointer;
+}
+.product-search-more:hover { background: var(--cream-100); }
+
+/* ---------------------------- analytics movers ---------------------------- */
+.seller-lists { gap: 0; }
+.seller-lists > div { min-width: 0; }
+.seller-lists > div + div { border-left: 1px solid var(--border); }
+.seller-list-title {
+  padding: 7px 12px; font-size: 10px; text-transform: uppercase; letter-spacing: 0.07em;
+  font-weight: 800; color: var(--muted-soft); border-bottom: 1px solid var(--border);
+  background: var(--cream-50);
+}
+@media (max-width: 760px) {
+  .seller-lists { grid-template-columns: 1fr; }
+  .seller-lists > div + div { border-left: 0; border-top: 1px solid var(--border); }
+}
+
+/* item-wise sales summary total row (v1.2.0) */
+table.table tfoot td {
+  padding: 8px 10px; border-top: 1px solid var(--border);
+  font-size: 12.3px; color: var(--text); background: var(--cream-50);
+}
+table.table tfoot td.num { font-family: var(--font-mono); font-variant-numeric: tabular-nums; white-space: nowrap; }
+table.table tfoot td.strong { font-weight: 700; color: var(--text); }
