@@ -6,6 +6,7 @@ import { useApp } from '../state/AppContext';
 import { Button, Field, Input, PasswordField } from '../components/ui';
 import { DEFAULT_LOGIN_ART } from '../lib/assets';
 import { safeInternalPath } from '../lib/navigation';
+import { LocalRestorePanel } from '../components/LocalRestorePanel';
 
 export default function Login() {
   const { settings, login } = useApp();
@@ -80,6 +81,8 @@ export default function Login() {
           {busy ? 'Signing in…' : 'Login to workspace'}
         </Button>
       </form>
+
+      <LocalRestorePanel />
 
       <div className="auth-links">
         <Link to="/help">Help &amp; Guide</Link>

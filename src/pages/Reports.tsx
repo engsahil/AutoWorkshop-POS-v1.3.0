@@ -17,6 +17,7 @@ import { downloadCsv } from '../lib/csv';
 import { formatMoney, fmtDate, fmtDateTime, formatQty } from '../lib/money';
 import { zonedDayRange } from '../lib/time';
 import { itemSales, invoiceStats } from '../lib/itemSales';
+import { remainingBalancePaisa, summariseExpenses } from '../lib/analytics';
 
 type Tab = 'overview' | 'pl' | 'sales' | 'sales-summary' | 'expenses' | 'purchases' | 'returns';
 
@@ -48,7 +49,7 @@ export default function Reports() {
   const summary = useAsync(() => rangeSummary(from, to), [range.from, range.to]);
   const invoices = useAsync(() => invoicesBetween(from, to), [range.from, range.to]);
   const payments = useAsync(() => paymentsBetween(from, to), [range.from, range.to]);
-  const expenses = useAsync(() => expensesBetween(from, to), [range.from, range.to]);
+  const expenses = useAsync(() => expensesBetween(from, to), [range.from, range.to], { live: true });
   const purchases = useAsync(() => purchasesBetween(from, to), [range.from, range.to]);
   const returns = useAsync(() => returnsBetween(from, to), [range.from, range.to]);
   const customers = useAsync(() => dbAll<Customer>('customers'), []);
@@ -59,8 +60,12 @@ export default function Reports() {
   const s = summary.data;
   // Complete item-wise sales: every billed spare part and service/labour line.
   const items = useMemo(() => itemSales(invoices.data ?? [], 'all'), [invoices.data]);
-  const approvedExpenses = useMemo(() => (expenses.data ?? []).filter((e) => e.status === 'approved'), [expenses.data]);
-  const expenseTotal = approvedExpenses.reduce((a, e) => a + e.amountPaisa, 0);
+  const expenseSummary = useMemo(() => summariseExpenses(expenses.data ?? []), [expenses.data]);
+  const approvedExpenses = expenseSummary.approved;
+  const expenseTotal = expenseSummary.totalPaisa;
+  const overviewNetRevenuePaisa = s?.netRevenuePaisa ?? 0;
+  const remainingBalance = remainingBalancePaisa(s?.collectedPaisa ?? 0, s?.refundsPaisa ?? 0, expenseTotal);
+  const overviewDataLoading = summary.loading || expenses.loading;
   const byCategory = useMemo(() => {
     const map = new Map<string, number>();
     for (const e of approvedExpenses) map.set(e.category, (map.get(e.category) ?? 0) + e.amountPaisa);
@@ -85,15 +90,18 @@ export default function Reports() {
         ['Period', `${fmtDate(from)} to ${fmtDate(to)}`],
         [],
         ['Gross sales', (s?.grossSalesPaisa ?? 0) / 100],
-        ['Net sales', (s?.netSalesPaisa ?? 0) / 100],
+        ['Net revenue (net sales less returns)', overviewNetRevenuePaisa / 100],
         ['Invoices', s?.invoiceCount ?? 0],
         ['Items sold', items.totals.qty],
         ['Distinct items', items.totals.distinctProducts],
         ['Discounts', (s?.invoiceDiscountPaisa ?? 0) / 100],
         ['Returns', (s?.returnsNetPaisa ?? 0) / 100],
         ['Refunds', (s?.refundsPaisa ?? 0) / 100],
-        ['Collected', (s?.collectedPaisa ?? 0) / 100],
+        ['Collected (cash, card, bank and online sale payments)', (s?.collectedPaisa ?? 0) / 100],
         ['Outstanding', (s?.duePaisa ?? 0) / 100],
+        ['Approved expenses', expenseTotal / 100],
+        ['Expense entries (pending and approved)', expenseSummary.recordedCount],
+        ['Remaining balance (all sale receipts less actual refunds and approved expenses; not drawer cash)', remainingBalance / 100],
         [],
         ['Invoice', 'Date', 'Customer', 'Distinct products', 'Total qty', 'Gross', 'Discount', 'Net', 'Paid', 'Outstanding', 'Status'],
         ...stats.map(({ invoice: i, stats: st }) => [
@@ -193,7 +201,7 @@ export default function Reports() {
             {summary.loading && !s ? <Loading /> : (
               <div className="report-kpis">
                 <div className="report-kpi"><div className="lbl">Gross sales</div><div className="val">{formatMoney(s?.grossSalesPaisa ?? 0, { currency: settings.profile.currency, decimals: false })}</div><div className="hint">before discounts &amp; returns</div></div>
-                <div className="report-kpi"><div className="lbl">Net sales</div><div className="val">{formatMoney(s?.netSalesPaisa ?? 0, { currency: settings.profile.currency, decimals: false })}</div><div className="hint">after discounts</div></div>
+                <div className="report-kpi"><div className="lbl">Net revenue</div><div className="val">{formatMoney(overviewNetRevenuePaisa, { currency: settings.profile.currency, decimals: false })}</div><div className="hint">net sales less returns · pre-tax</div></div>
                 <div className="report-kpi"><div className="lbl">Total invoices</div><div className="val">{s?.invoiceCount ?? 0}</div><div className="hint">completed</div></div>
                 <div className="report-kpi"><div className="lbl">Items sold</div><div className="val">{formatQty(items.totals.qty)}</div><div className="hint">{items.totals.distinctProducts} distinct items</div></div>
                 <div className="report-kpi"><div className="lbl">Discounts</div><div className="val">{formatMoney(s?.invoiceDiscountPaisa ?? 0, { currency: settings.profile.currency, decimals: false })}</div><div className="hint">invoice level</div></div>
@@ -201,6 +209,8 @@ export default function Reports() {
                 <div className="report-kpi"><div className="lbl">Refunds</div><div className="val">{formatMoney(s?.refundsPaisa ?? 0, { currency: settings.profile.currency, decimals: false })}</div><div className="hint">paid back to customers</div></div>
                 <div className="report-kpi"><div className="lbl">Collected</div><div className="val">{formatMoney(s?.collectedPaisa ?? 0, { currency: settings.profile.currency, decimals: false })}</div><div className="hint">receipts in period</div></div>
                 <div className="report-kpi"><div className="lbl">Outstanding</div><div className="val">{formatMoney(s?.duePaisa ?? 0, { currency: settings.profile.currency, decimals: false })}</div><div className="hint">due on these invoices</div></div>
+                <div className="report-kpi"><div className="lbl">Expenses</div><div className="val">{overviewDataLoading ? '—' : formatMoney(expenseTotal, { currency: settings.profile.currency, decimals: false })}</div><div className="hint">{overviewDataLoading ? 'loading period data…' : `approved total · ${expenseSummary.recordedCount} pending/approved ${expenseSummary.recordedCount === 1 ? 'entry' : 'entries'}`}</div></div>
+                <div className="report-kpi"><div className="lbl">Remaining balance</div><div className="val" style={{ color: remainingBalance < 0 ? 'var(--danger)' : undefined }}>{overviewDataLoading ? '—' : formatMoney(remainingBalance, { currency: settings.profile.currency, decimals: false })}</div><div className="hint">all sale receipts − actual refunds − approved expenses; not drawer cash</div></div>
               </div>
             )}
           </Card>

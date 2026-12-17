@@ -1,9 +1,29 @@
 # Servixa — Auto Workshop POS · release notes
 
 **Product:** Servixa Auto Workshop Management POS
-**Version:** 1.3.0
-**Release date:** 9 December 2026
+**Version:** 2.1.0
+**Release date:** 17 December 2026
 **Architecture:** static React + TypeScript + Vite PWA, IndexedDB, no backend, no database server, no sync
+
+---
+
+## Version 2.1.0 — return-aware reporting and local restore
+
+### Reports
+- Daily Overview shows **Net revenue** (net sales less returns), retaining the documented pre-return Net sales calculation used by item-wise reports and the profit engine.
+- Period-filtered expense KPIs show approved expense totals and the count of pending/approved recorded entries.
+- Remaining balance is calculated as all non-void sale receipts (cash, card, bank and online) less actual non-void refund payments and approved expenses. It is labelled as a period balance, not drawer cash; credit notes are not deducted a second time.
+- Overview CSV includes the same return-aware revenue, expense totals/count and remaining-balance definitions.
+
+### Local restore
+- Login and first-run Setup can restore only supported Servixa full JSON backups and ZIP data archives. Files are parsed locally; unsupported formats are not guessed at or uploaded.
+- Restore requires a validation preview, a selected restored administrator, a newly chosen password and explicit `RESTORE` confirmation. Old passwords are not exported or verified; other restored staff accounts remain disabled until reset.
+- The resulting security settings keep whichever current-device or backup password, lockout and session requirements are stricter, rather than weakening local authentication.
+- JSON and ZIP clean restores preserve a checksummed pre-import safety copy, restore transactionally, verify written records/settings/credentials and clear any old session. The logical schema version is stamped at its existing value; database, backup and archive format versions are unchanged.
+
+### Version and update safety
+- App version references are 2.1.0. IndexedDB schema remains 3, JSON backup format remains 1, and ZIP archive format remains 2.
+- Existing local PWA update behaviour is unchanged; no production config or deployment target is changed.
 
 ---
 

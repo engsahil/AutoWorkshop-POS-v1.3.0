@@ -16,21 +16,29 @@
  * CompressionStream when present and falls back to stored (uncompressed)
  * entries, which every ZIP reader accepts.
  */
-import { STORE_NAMES, withTx, openDB, type StoreName } from './db';
-import { hashPassword, passwordIssues, randomSalt } from './auth';
+import { DEFAULT_SETTINGS, mergeAppSettings, safeImageData, STORE_NAMES, getSettings, withTx, openDB, type StoreName } from './db';
+import { clearSession, hashPassword, passwordIssues, passwordPolicyForRestore, randomSalt, safeUserPreferences, PASSWORD_HASH_ITERATIONS } from './auth';
 import { uid } from './ids';
-import { readZipDirectory, readZipText } from './import/zip';
+import { readZipDirectory, type ZipEntry } from './import/zip';
 import { splitDelimited } from './import/csv';
-import { DEFAULT_SETTINGS } from './db';
 import {
   APP_VERSION, ARCHIVE_VERSION, SCHEMA_VERSION,
   type AppSettings, type MetaRecord, type Sequence, type User
 } from './types';
 import type { ImportHistoryEntry } from './import/types';
-import { checksumOf, createSafetySnapshot, type SafetySnapshotMeta } from './migrations';
+import {
+  checksumOf, createSafetySnapshot, listSafetySnapshots, readSafetySnapshot, safetySnapshotKey,
+  SAFETY_SNAPSHOT_INDEX_KEY, verifySafetySnapshot, type SafetySnapshotMeta
+} from './migrations';
 
 export const ARCHIVE_FORMAT = 'servixa-data-archive';
 export const MAX_ARCHIVE_BYTES = 120 * 1024 * 1024;
+export const MAX_ARCHIVE_UNCOMPRESSED_BYTES = 256 * 1024 * 1024;
+const MAX_ARCHIVE_ENTRIES = 512;
+const MAX_ARCHIVE_ASSET_BYTES = 16 * 1024 * 1024;
+const RESTORABLE_ASSET_KEYS = new Set(['logo', 'loginArt', 'heroArt', 'setupArt']);
+const RESTORABLE_ASSET_MIMES = new Set(['image/png', 'image/jpeg', 'image/jpg', 'image/webp', 'image/svg+xml', 'image/gif']);
+const RESTORABLE_SETTINGS_KEYS = new Set(['profile', 'documents', 'security', 'notifications', 'loginCopy', 'roles', 'setupComplete', 'onboardingDismissed', 'winter']);
 export { ARCHIVE_VERSION };
 
 /* ------------------------------- csv writer ------------------------------- */
@@ -328,7 +336,7 @@ export const TABLES: TableDef[] = [
     columns: [col('key'), col('prefix'), col('next', 'n'), col('padding', 'n')]
   },
   {
-    entity: 'users', file: 'users.csv', label: 'Users (no credentials)',
+    entity: 'users', file: 'users.csv', label: 'Users (no credentials)', businessKey: ['username'],
     columns: [...BASE_COLS, col('username'), col('name'), col('role'), col('email'), col('phone'),
       col('active', 'b'), col('isOwner', 'b'), col('avatar'), col('preferences', 'j'), col('lastLogin', 'n')]
   },
@@ -649,12 +657,195 @@ function parseCsv(text: string): { header: string[]; rows: Record<string, string
   return { header, rows };
 }
 
+function validateArchiveTables(
+  tables: Record<string, Record<string, unknown>[]>, manifest: ArchiveManifest, checkManifestCounts = true
+) {
+  const issues: ParsedArchive['issues'] = [];
+  const entityIds = new Map<string, Set<string>>();
+  const entityRows = (entity: string) => tables[entity] ?? [];
+  const topLevel = TABLES.filter((table) => table.store || ['users', 'sequences', 'import_history'].includes(table.entity));
+
+  for (const table of topLevel) {
+    const rows = entityRows(table.entity);
+    const key = table.entity === 'sequences' ? 'key' : 'id';
+    const seen = new Set<string>();
+    let missing = 0;
+    let duplicate = 0;
+    for (const row of rows) {
+      const value = String(row?.[key] ?? '').trim();
+      if (!value) { missing++; continue; }
+      if (seen.has(value)) duplicate++;
+      seen.add(value);
+    }
+    if (missing || duplicate) {
+      issues.push({ level: 'error', message: `${table.file} has ${missing} record(s) without ${key} and ${duplicate} duplicate ${key} value(s).` });
+    }
+    if (key === 'id') entityIds.set(table.entity, seen);
+
+    if (table.businessKey && table.entity !== 'parts') {
+      // Duplicate part SKUs are deliberately reconciled by `reconcileParts`,
+      // which preserves one stock record and remaps dependent lines/movements.
+      const businessKeys = new Set<string>();
+      let duplicates = 0;
+      let missingBusinessKey = 0;
+      for (const row of rows) {
+        const value = table.businessKey.map((field) => String(row?.[field] ?? '').trim().toLowerCase()).join('␟');
+        if (!value || value.split('␟').some((part) => !part)) { missingBusinessKey++; continue; }
+        if (businessKeys.has(value)) duplicates++;
+        businessKeys.add(value);
+      }
+      if (duplicates || missingBusinessKey) {
+        issues.push({ level: 'error', message: `${table.file} has ${missingBusinessKey} missing and ${duplicates} duplicate business key(s).` });
+      }
+    }
+  }
+
+  const validRoles = new Set(['Administrator', 'Manager', 'Cashier', 'Mechanic', 'Inventory Manager']);
+  const invalidUsers = entityRows('users').filter((row) => {
+    const username = String(row.username ?? '').trim().toLowerCase();
+    const role = String(row.role ?? 'Cashier');
+    return !/^[a-z0-9._-]{3,32}$/.test(username) || !validRoles.has(role);
+  }).length;
+  if (invalidUsers) issues.push({ level: 'error', message: `${invalidUsers} user account(s) have an invalid username or role.` });
+  const invoiceMoneyFields = ['subtotalPaisa', 'discountPaisa', 'taxPaisa', 'totalPaisa', 'paidPaisa', 'duePaisa'];
+  const badInvoices = entityRows('invoices').filter((row) => invoiceMoneyFields.some((field) =>
+    !Number.isSafeInteger(row[field]) || Number(row[field]) < 0
+  )).length;
+  if (badInvoices) issues.push({ level: 'error', message: `${badInvoices} invoice record(s) have invalid monetary values.` });
+  const returnMoneyFields = ['subtotalPaisa', 'taxPaisa', 'totalPaisa', 'refundPaisa'];
+  const badReturns = entityRows('returns').filter((row) => returnMoneyFields.some((field) =>
+    !Number.isSafeInteger(row[field]) || Number(row[field]) < 0
+  )).length;
+  if (badReturns) issues.push({ level: 'error', message: `${badReturns} return record(s) have invalid monetary values.` });
+  const allowedMethods = new Set(['cash', 'card', 'bank', 'online']);
+  const badExpenses = entityRows('expenses').filter((row) =>
+    !Number.isSafeInteger(row.amountPaisa) || Number(row.amountPaisa) < 0 ||
+    !allowedMethods.has(String(row.method ?? '')) || !['pending', 'approved'].includes(String(row.status ?? ''))
+  ).length;
+  if (badExpenses) issues.push({ level: 'error', message: `${badExpenses} expense record(s) have an invalid amount, method or approval status.` });
+  const badPayments = entityRows('payments').filter((row) =>
+    !Number.isSafeInteger(row.amountPaisa) || Number(row.amountPaisa) < 0 ||
+    !allowedMethods.has(String(row.method ?? '')) || !['sale', 'purchase', 'refund', 'credit'].includes(String(row.kind ?? ''))
+  ).length;
+  if (badPayments) issues.push({ level: 'error', message: `${badPayments} payment record(s) have an invalid amount, method or kind.` });
+
+  const refRules: { from: string; field: string; to: string; required?: boolean }[] = [
+    { from: 'vehicles', field: 'customerId', to: 'customers', required: true },
+    { from: 'parts', field: 'supplierId', to: 'suppliers' },
+    { from: 'purchases', field: 'supplierId', to: 'suppliers', required: true },
+    { from: 'purchase_lines', field: 'purchaseId', to: 'purchases', required: true },
+    { from: 'purchase_lines', field: 'partId', to: 'parts' },
+    { from: 'invoices', field: 'customerId', to: 'customers' },
+    { from: 'invoices', field: 'vehicleId', to: 'vehicles' },
+    { from: 'invoices', field: 'jobCardId', to: 'jobcards' },
+    { from: 'invoice_lines', field: 'invoiceId', to: 'invoices', required: true },
+    { from: 'payments', field: 'invoiceId', to: 'invoices' },
+    { from: 'payments', field: 'purchaseId', to: 'purchases' },
+    { from: 'payments', field: 'customerId', to: 'customers' },
+    { from: 'payments', field: 'supplierId', to: 'suppliers' },
+    { from: 'jobcards', field: 'customerId', to: 'customers', required: true },
+    { from: 'jobcards', field: 'vehicleId', to: 'vehicles', required: true },
+    { from: 'jobcards', field: 'mechanicId', to: 'users' },
+    { from: 'jobcards', field: 'invoiceId', to: 'invoices' },
+    { from: 'job_lines', field: 'jobCardId', to: 'jobcards', required: true },
+    { from: 'job_history', field: 'jobCardId', to: 'jobcards', required: true },
+    { from: 'returns', field: 'invoiceId', to: 'invoices', required: true },
+    { from: 'returns', field: 'customerId', to: 'customers' },
+    { from: 'return_lines', field: 'returnId', to: 'returns', required: true },
+    { from: 'return_lines', field: 'partId', to: 'parts' },
+    { from: 'warranty', field: 'customerId', to: 'customers', required: true },
+    { from: 'warranty', field: 'vehicleId', to: 'vehicles' },
+    { from: 'warranty', field: 'invoiceId', to: 'invoices' },
+    { from: 'warranty', field: 'partId', to: 'parts' },
+    { from: 'warranty', field: 'serviceId', to: 'services' },
+    { from: 'warranty_claims', field: 'warrantyId', to: 'warranty', required: true },
+    { from: 'cash_shifts', field: 'userId', to: 'users', required: true },
+    { from: 'cash_movements', field: 'shiftId', to: 'cash_shifts', required: true },
+    { from: 'stock_moves', field: 'partId', to: 'parts', required: true }
+  ];
+  for (const rule of refRules) {
+    const targetIds = entityIds.get(rule.to) ?? new Set<string>();
+    let bad = 0;
+    for (const row of entityRows(rule.from)) {
+      const value = String(row?.[rule.field] ?? '');
+      if ((!value && rule.required) || (value && !targetIds.has(value))) bad++;
+    }
+    if (bad) issues.push({ level: 'error', message: `${bad} ${rule.from} ${rule.field} reference(s) are missing or point to absent ${rule.to} records.` });
+  }
+
+  for (const [entity, field, label] of [
+    ['invoice_lines', 'lineId', 'invoice line'], ['purchase_lines', 'lineId', 'purchase line'],
+    ['job_lines', 'lineId', 'job-card line'], ['return_lines', 'lineId', 'return line']
+  ] as const) {
+    const parentField = entity === 'invoice_lines' ? 'invoiceId' : entity === 'purchase_lines' ? 'purchaseId' : entity === 'job_lines' ? 'jobCardId' : 'returnId';
+    const seen = new Set<string>();
+    let missing = 0;
+    let duplicate = 0;
+    for (const row of entityRows(entity)) {
+      const id = String(row?.[field] ?? '');
+      const parent = String(row?.[parentField] ?? '');
+      if (!id || !parent) { missing++; continue; }
+      const key = `${parent}\u241f${id}`;
+      if (seen.has(key)) duplicate++;
+      seen.add(key);
+    }
+    if (missing || duplicate) issues.push({ level: 'error', message: `${label} rows have ${missing} missing parent/line IDs and ${duplicate} duplicate line IDs.` });
+  }
+
+  for (const row of entityRows('invoice_lines')) {
+    const refId = String(row.refId ?? '');
+    const kind = String(row.kind ?? '');
+    const target = kind === 'part' ? 'parts' : kind === 'service' ? 'services' : kind === 'labor' ? 'labor' : null;
+    if (refId && target && !entityIds.get(target)?.has(refId)) {
+      issues.push({ level: 'error', message: `An invoice line references a missing ${target} record.` });
+    }
+  }
+  for (const row of entityRows('job_lines')) {
+    const refId = String(row.refId ?? '');
+    const kind = String(row.kind ?? '');
+    const target = kind === 'part' ? 'parts' : kind === 'service' ? 'services' : kind === 'labor' ? 'labor' : null;
+    if (refId && target && !entityIds.get(target)?.has(refId)) {
+      issues.push({ level: 'error', message: `A job-card line references a missing ${target} record.` });
+    }
+  }
+
+  if (checkManifestCounts) {
+    const manifestFileCounts = new Map((Array.isArray(manifest.files) ? manifest.files : []).map((file) => [file.entity, file.rows]));
+    for (const [entity, count] of manifestFileCounts) {
+      if (Number.isFinite(count) && (tables[entity]?.length ?? 0) !== count) {
+        issues.push({ level: 'error', message: `${entity} record count does not match the archive manifest.` });
+      }
+    }
+    for (const [entity, count] of Object.entries(manifest.counts ?? {})) {
+      if (tables[entity] && Number.isFinite(count) && tables[entity].length !== count) {
+        issues.push({ level: 'error', message: `${entity} record count does not match the archive manifest.` });
+      }
+    }
+  }
+  return issues;
+}
+
 export async function parseDataArchive(file: File): Promise<ParsedArchive> {
   if (file.size > MAX_ARCHIVE_BYTES) {
     throw new Error(`Archive is larger than ${Math.round(MAX_ARCHIVE_BYTES / 1024 / 1024)} MB.`);
   }
   const bytes = new Uint8Array(await file.arrayBuffer());
   const entries = readZipDirectory(bytes);
+  if (entries.length > MAX_ARCHIVE_ENTRIES) throw new Error(`Archive has more than ${MAX_ARCHIVE_ENTRIES} files.`);
+  let uncompressedBytes = 0;
+  const entryNames = new Set<string>();
+  for (const entry of entries) {
+    if (!entry.name || entryNames.has(entry.name)) throw new Error('Archive contains an empty or duplicate file name.');
+    if (!Number.isSafeInteger(entry.size) || entry.size < 0 || !Number.isSafeInteger(entry.compressedSize) || entry.compressedSize < 0) {
+      throw new Error(`Archive entry ${entry.name} has invalid size metadata.`);
+    }
+    if (entry.size > MAX_ARCHIVE_UNCOMPRESSED_BYTES) throw new Error(`Archive entry ${entry.name} exceeds the uncompressed size limit.`);
+    uncompressedBytes += entry.size;
+    if (uncompressedBytes > MAX_ARCHIVE_UNCOMPRESSED_BYTES) {
+      throw new Error(`Archive expands beyond the ${Math.round(MAX_ARCHIVE_UNCOMPRESSED_BYTES / 1024 / 1024)} MB uncompressed limit.`);
+    }
+    entryNames.add(entry.name);
+  }
   const byName = new Map(entries.map((e) => [e.name, e]));
   const manifestEntry = byName.get('manifest.json');
   if (!manifestEntry) throw new Error('This ZIP has no manifest.json, so it is not a Servixa data archive.');
@@ -662,13 +853,42 @@ export async function parseDataArchive(file: File): Promise<ParsedArchive> {
   const issues: ParsedArchive['issues'] = [];
   let manifest: ArchiveManifest;
   try {
-    manifest = JSON.parse(await readZipText(bytes, manifestEntry)) as ArchiveManifest;
+    manifest = JSON.parse(await readArchiveText(bytes, manifestEntry)) as ArchiveManifest;
   } catch {
     throw new Error('manifest.json could not be read as JSON.');
   }
+  if (!manifest || typeof manifest !== 'object') throw new Error('manifest.json does not contain a valid archive manifest.');
   if (manifest.format !== ARCHIVE_FORMAT) throw new Error('Unrecognised archive format marker.');
+  if (!Number.isInteger(manifest.version) || manifest.version < 1) throw new Error('The archive is missing a valid format version.');
   if (manifest.version > ARCHIVE_VERSION) {
     throw new Error(`Archive version ${manifest.version} is newer than this app supports (${ARCHIVE_VERSION}).`);
+  }
+  if (manifest.schemaVersion != null && (!Number.isInteger(manifest.schemaVersion) || manifest.schemaVersion < 1)) {
+    throw new Error('The archive contains an invalid data-schema version.');
+  }
+  if (manifest.schemaVersion != null && manifest.schemaVersion > SCHEMA_VERSION) {
+    throw new Error(`Data schema ${manifest.schemaVersion} is newer than this app supports (${SCHEMA_VERSION}). Update Servixa first.`);
+  }
+  const isRecord = (value: unknown): value is Record<string, unknown> =>
+    !!value && typeof value === 'object' && !Array.isArray(value);
+  if (manifest.checksums != null && !isRecord(manifest.checksums)) throw new Error('The archive contains an invalid checksums map.');
+  if (manifest.counts != null && !isRecord(manifest.counts)) throw new Error('The archive contains an invalid record-count map.');
+  if (manifest.files != null && !Array.isArray(manifest.files)) throw new Error('The archive contains an invalid file manifest.');
+  if (Array.isArray(manifest.files) && manifest.files.some((file) =>
+    !file || typeof file.file !== 'string' || !file.file || typeof file.entity !== 'string' || !file.entity ||
+    !Number.isInteger(file.rows) || file.rows < 0)) {
+    throw new Error('The archive file manifest contains an invalid entity or row count.');
+  }
+  for (const count of Object.values(manifest.counts ?? {})) {
+    if (!Number.isInteger(count) || count < 0) throw new Error('The archive contains an invalid record count.');
+  }
+  for (const digest of Object.values(manifest.checksums ?? {})) {
+    if (typeof digest !== 'string' || !/^(sha256|fnv1a):[a-f0-9]+$/i.test(digest)) {
+      throw new Error('The archive contains an invalid file checksum.');
+    }
+  }
+  if (manifest.schemaVersion == null) {
+    issues.push({ level: 'warning', message: 'This older archive has no data-schema marker; legacy column compatibility checks will be used.' });
   }
 
   // Verify every stored file against the manifest before anything is planned.
@@ -707,7 +927,7 @@ export async function parseDataArchive(file: File): Promise<ParsedArchive> {
       tables[table.entity] = [];
       continue;
     }
-    const { header, rows } = parseCsv(await readZipText(bytes, entry));
+    const { header, rows } = parseCsv(await readArchiveText(bytes, entry));
     const missing = table.columns.filter((c) => !c.optional && !header.includes(c.name)).map((c) => c.name);
     if (missing.length) {
       issues.push({ level: 'error', message: `${table.file} is missing column(s): ${missing.join(', ')}.` });
@@ -723,10 +943,14 @@ export async function parseDataArchive(file: File): Promise<ParsedArchive> {
   const settings: Partial<AppSettings> = {};
   const settingsEntry = byName.get('settings.csv');
   if (settingsEntry) {
-    const { rows } = parseCsv(await readZipText(bytes, settingsEntry));
+    const { rows } = parseCsv(await readArchiveText(bytes, settingsEntry));
     for (const row of rows) {
       const key = row.key;
       if (!key) continue;
+      if (!RESTORABLE_SETTINGS_KEYS.has(key)) {
+        issues.push({ level: 'warning', message: `Unknown setting “${key}” was not restored.` });
+        continue;
+      }
       try {
         (settings as Record<string, unknown>)[key] = row.value ? JSON.parse(csvCellValue(row.value)) : undefined;
       } catch {
@@ -734,36 +958,91 @@ export async function parseDataArchive(file: File): Promise<ParsedArchive> {
       }
     }
   } else {
-    issues.push({ level: 'warning', message: 'settings.csv is missing; current settings will be kept.' });
+    issues.push({ level: 'warning', message: 'settings.csv is missing; a clean restore will use application defaults, while a merge keeps current settings.' });
   }
 
   const assets: Record<string, string> = {};
   const assetsEntry = byName.get('assets.csv');
   if (assetsEntry) {
-    const { rows } = parseCsv(await readZipText(bytes, assetsEntry));
+    const { rows } = parseCsv(await readArchiveText(bytes, assetsEntry));
     for (const row of rows) {
+      const key = String(row.key ?? '');
       const entry = byName.get(row.file ?? '');
-      if (!entry || !row.key) continue;
+      const mime = String(row.mime ?? '').toLowerCase();
+      if (!entry || !key) {
+        issues.push({ level: 'warning', message: 'An artwork entry has no matching file or setting key and was skipped.' });
+        continue;
+      }
+      if (!RESTORABLE_ASSET_KEYS.has(key) || !RESTORABLE_ASSET_MIMES.has(mime)) {
+        issues.push({ level: 'warning', message: `Artwork “${key}” uses an unsupported setting or image type and was skipped.` });
+        continue;
+      }
+      if (entry.size > MAX_ARCHIVE_ASSET_BYTES) {
+        issues.push({ level: 'error', message: `Artwork “${key}” exceeds the ${Math.round(MAX_ARCHIVE_ASSET_BYTES / 1024 / 1024)} MB image limit.` });
+        continue;
+      }
       const data = await extractEntryBytes(bytes, entry);
-      assets[row.key] = `data:${row.mime || 'application/octet-stream'};base64,${toBase64(data)}`;
+      if (row.bytes && Number(row.bytes) !== data.byteLength) {
+        issues.push({ level: 'error', message: `Artwork “${key}” does not match its declared byte count.` });
+        continue;
+      }
+      assets[key] = `data:${mime};base64,${toBase64(data)}`;
     }
   }
 
+  issues.push(...validateArchiveTables(tables, manifest));
   return { manifest, tables, settings, assets, issues };
 }
 
-async function extractEntryBytes(bytes: Uint8Array, entry: { name: string; method: number; compressedSize: number; offset: number }): Promise<Uint8Array> {
+async function extractEntryBytes(bytes: Uint8Array, entry: ZipEntry): Promise<Uint8Array> {
+  if (!Number.isSafeInteger(entry.offset) || entry.offset < 0 || entry.offset + 30 > bytes.byteLength) {
+    throw new Error(`Damaged ZIP entry: ${entry.name}`);
+  }
   const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
   if (view.getUint32(entry.offset, true) !== 0x04034b50) throw new Error(`Damaged ZIP entry: ${entry.name}`);
+  if (view.getUint16(entry.offset + 8, true) !== entry.method) throw new Error(`ZIP compression metadata disagrees for ${entry.name}.`);
+  if (entry.size > MAX_ARCHIVE_UNCOMPRESSED_BYTES) throw new Error(`ZIP entry ${entry.name} exceeds the uncompressed size limit.`);
   const nameLen = view.getUint16(entry.offset + 26, true);
   const extraLen = view.getUint16(entry.offset + 28, true);
+  const localName = new TextDecoder('utf-8').decode(bytes.subarray(entry.offset + 30, entry.offset + 30 + nameLen));
+  if (localName !== entry.name) throw new Error(`ZIP entry name disagrees for ${entry.name}.`);
   const start = entry.offset + 30 + nameLen + extraLen;
-  const data = bytes.subarray(start, start + entry.compressedSize);
-  if (entry.method === 0) return data;
+  const end = start + entry.compressedSize;
+  if (start < 0 || end > bytes.byteLength || end < start) throw new Error(`Damaged ZIP entry: ${entry.name}`);
+  const data = bytes.subarray(start, end);
+  if (entry.method === 0) {
+    if (entry.compressedSize !== entry.size) throw new Error(`Stored ZIP entry ${entry.name} has inconsistent sizes.`);
+    return data.slice();
+  }
   if (entry.method !== 8) throw new Error(`Unsupported ZIP compression in ${entry.name}.`);
   if (typeof DecompressionStream === 'undefined') throw new Error('This browser cannot decompress the archive.');
   const stream = new Blob([data as unknown as BlobPart]).stream().pipeThrough(new DecompressionStream('deflate-raw'));
-  return new Uint8Array(await new Response(stream).arrayBuffer());
+  const reader = stream.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      total += value.byteLength;
+      if (total > MAX_ARCHIVE_UNCOMPRESSED_BYTES || total > entry.size) {
+        await reader.cancel();
+        throw new Error(`ZIP entry ${entry.name} expands beyond its declared or allowed size.`);
+      }
+      chunks.push(value);
+    }
+  } finally {
+    reader.releaseLock();
+  }
+  if (total !== entry.size) throw new Error(`ZIP entry ${entry.name} has an incorrect uncompressed size.`);
+  const result = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of chunks) { result.set(chunk, offset); offset += chunk.byteLength; }
+  return result;
+}
+
+async function readArchiveText(bytes: Uint8Array, entry: ZipEntry): Promise<string> {
+  return new TextDecoder('utf-8').decode(await extractEntryBytes(bytes, entry));
 }
 
 function toBase64(bytes: Uint8Array): string {
@@ -806,7 +1085,7 @@ interface CurrentIndex {
 
 function businessKeyOf(table: TableDef, row: Record<string, unknown>): string | null {
   if (!table.businessKey?.length) return null;
-  const parts = table.businessKey.map((k) => String(row[k] ?? '').toLowerCase());
+  const parts = table.businessKey.map((k) => String(row[k] ?? '').trim().toLowerCase());
   return parts.every((p) => p !== '') ? parts.join('␟') : null;
 }
 
@@ -819,6 +1098,18 @@ export async function readCurrentIndex(): Promise<CurrentIndex> {
     index.businessKeys[table.entity] = new Set(
       rows.map((r) => businessKeyOf(table, r)).filter((k): k is string => !!k));
   }
+  const history = await withTx(['meta'], 'readonly', (tx) => tx.get<MetaRecord>('meta', 'import.history'));
+  index.ids.import_history = new Set(
+    ((history?.value as ImportHistoryEntry[] | undefined) ?? []).map((entry) => String(entry.id))
+  );
+  const users = await withTx(['users'], 'readonly', (tx) => tx.all<Record<string, unknown>>('users'));
+  const userTable = TABLES.find((table) => table.entity === 'users');
+  index.ids.users = new Set(users.map((user) => String(user.id)));
+  index.businessKeys.users = new Set(userTable
+    ? users.map((user) => businessKeyOf(userTable, user)).filter((key): key is string => !!key)
+    : []);
+  const sequences = await withTx(['sequences'], 'readonly', (tx) => tx.all<Sequence>('sequences'));
+  index.ids.sequences = new Set(sequences.map((sequence) => String(sequence.key)));
   return index;
 }
 
@@ -829,13 +1120,13 @@ export function planRestore(archive: ParsedArchive, mode: RestoreMode, current: 
 
   const entities: EntityPlan[] = [];
   for (const table of TABLES) {
-    if (!table.store && !['sequences', 'users'].includes(table.entity)) continue;
+    if (!table.store && !['sequences', 'users', 'import_history'].includes(table.entity)) continue;
     const rows = archive.tables[table.entity] ?? [];
     let add = 0;
     let skip = 0;
     let conflicts = 0;
     for (const row of rows) {
-      const id = String(row.id ?? '');
+      const id = String((table.entity === 'sequences' ? row.key : row.id) ?? '');
       if (!id) { conflicts++; continue; }
       const exists = current.ids[table.entity]?.has(id) ?? false;
       const key = businessKeyOf(table, row);
@@ -853,15 +1144,17 @@ export function planRestore(archive: ParsedArchive, mode: RestoreMode, current: 
     add: acc.add + e.willAdd, skip: acc.skip + e.willSkip, conflict: acc.conflict + e.conflicts
   }), { add: 0, skip: 0, conflict: 0 });
 
-  const admins = (archive.tables.users ?? [])
-    .filter((u) => u.role === 'Administrator' || u.isOwner)
+  const archiveUsers = archive.tables.users ?? [];
+  const administrators = archiveUsers.filter((u) => u.role === 'Administrator' || u.isOwner);
+  const candidates = administrators.length ? administrators : archiveUsers;
+  const admins = candidates
     .map((u) => ({ id: String(u.id), name: String(u.name ?? 'Administrator'), username: String(u.username ?? '') }));
 
   if (mode === 'merge' && archive.tables.settings && Object.keys(archive.settings).length) {
     warnings.push('Merge keeps the settings and users already on this device; only missing records are added.');
   }
   if (mode === 'clean' && !admins.length) {
-    errors.push('The archive contains no administrator account, so a clean restore cannot issue a sign-in.');
+    errors.push('The archive contains no user account, so a clean restore cannot establish a sign-in.');
   }
   if (mode === 'clean' && totals.add === 0) {
     errors.push('The archive contains no records to restore.');
@@ -887,6 +1180,7 @@ export interface ApplyRestoreOptions {
   newPassword?: string;
   actorName?: string;
   actorId?: string;
+  safetySnapshot?: SafetySnapshotMeta;
 }
 
 function assemble(archive: ParsedArchive): Record<string, Record<string, unknown>[]> {
@@ -1023,12 +1317,28 @@ export function reconcileParts(
   return { remapped: idMap.size, droppedParts, droppedMoves: movesBefore - data.stock_moves.length };
 }
 
+function canonicalValue(value: unknown): unknown {
+  if (Array.isArray(value)) return value.map(canonicalValue);
+  if (value && typeof value === 'object') {
+    return Object.fromEntries(Object.keys(value as Record<string, unknown>).sort()
+      .map((key) => [key, canonicalValue((value as Record<string, unknown>)[key])]));
+  }
+  return value;
+}
+
+function sameRecord(a: unknown, b: unknown): boolean {
+  return JSON.stringify(canonicalValue(a)) === JSON.stringify(canonicalValue(b));
+}
+
 export interface ApplyResult {
   mode: RestoreMode;
   written: Record<string, number>;
   total: number;
+  verified: true;
+  checks: string[];
+  reconciliation: { remapped: number; droppedParts: number; droppedMoves: number };
   /** Checksummed copy of the workspace taken just before the restore. */
-  safetySnapshot?: SafetySnapshotMeta;
+  safetySnapshot: SafetySnapshotMeta;
 }
 
 export async function applyRestore(
@@ -1036,11 +1346,35 @@ export async function applyRestore(
 ): Promise<ApplyResult> {
   if (plan.errors.length) throw new Error(plan.errors[0]);
   const mode = options.mode;
-  // Preserve the pre-import state before a single byte is replaced.
-  const safetySnapshot = await createSafetySnapshot(mode === 'clean' ? 'restore' : 'import',
+  const structuralErrors = validateArchiveTables(archive.tables, archive.manifest, false)
+    .filter((issue) => issue.level === 'error');
+  if (structuralErrors.length) throw new Error(structuralErrors[0].message);
+
+  // Preserve and verify the pre-import state before a single business record is replaced.
+  const safetySnapshot = options.safetySnapshot ?? await createSafetySnapshot(mode === 'clean' ? 'restore' : 'import',
     `${mode === 'clean' ? 'Clean restore' : 'Merge'} from ${archive.manifest.businessName || 'archive'} created ${new Date(archive.manifest.createdAt).toLocaleString()}`);
+  if (!safetySnapshot.included) {
+    throw new Error('A complete safety backup could not fit in the browser snapshot limit. No data was changed; sign in and export a full ZIP backup before importing.');
+  }
+  const safetyCheck = await verifySafetySnapshot(safetySnapshot.id);
+  if (!safetyCheck?.ok) {
+    throw new Error('The pre-import safety backup could not be verified. No data was changed.');
+  }
+  const snapshotEntries: NonNullable<Awaited<ReturnType<typeof readSafetySnapshot>>>[] = [];
+  for (const meta of await listSafetySnapshots()) {
+    const entry = await readSafetySnapshot(meta.id);
+    if (entry) snapshotEntries.push(entry);
+  }
+  if (!snapshotEntries.some((entry) => entry.meta.id === safetySnapshot.id && !!entry.data)) {
+    throw new Error('The pre-import safety backup is missing. No data was changed.');
+  }
+
   const assembled = assemble(archive);
   const written: Record<string, number> = {};
+  const insertedRows: Partial<Record<StoreName, Record<string, unknown>[]>> = {};
+  const insertedUsers: User[] = [];
+  const insertedSequences: Sequence[] = [];
+  let reconciliation = { remapped: 0, droppedParts: 0, droppedMoves: 0 };
 
   let restoreSettings: AppSettings | null = null;
   let restoreUsers: User[] = [];
@@ -1049,8 +1383,10 @@ export async function applyRestore(
     const adminId = options.adminUserId;
     if (!adminId) throw new Error('Choose the administrator account to restore.');
     const password = options.newPassword ?? '';
-    const targetSettings = { ...DEFAULT_SETTINGS, ...archive.settings } as AppSettings;
-    const issues = passwordIssues(password, targetSettings.security ?? DEFAULT_SETTINGS.security);
+    const targetSettings = mergeAppSettings(archive.settings);
+    const currentSettings = await getSettings();
+    const restoredSecurity = passwordPolicyForRestore(targetSettings.security, currentSettings.security);
+    const issues = passwordIssues(password, restoredSecurity);
     if (issues.length) throw new Error(`Administrator password: ${issues.join(' · ')}`);
 
     const salt = randomSalt();
@@ -1063,17 +1399,18 @@ export async function applyRestore(
       const isChosen = String(u.id) === adminId;
       return {
         id: String(u.id), createdAt: Number(u.createdAt ?? Date.now()), updatedAt: Date.now(),
-        username: String(u.username ?? 'user').toLowerCase(), name: String(u.name ?? 'Staff'),
+        username: String(u.username ?? 'user').trim().toLowerCase(), name: String(u.name ?? 'Staff'),
         role: (isChosen ? 'Administrator' : u.role ?? 'Cashier') as User['role'],
         email: u.email, phone: u.phone, active: isChosen, isOwner: isChosen,
-        passwordHash: isChosen ? passwordHash : '', salt: isChosen ? salt : '', iterations: 150_000,
-        avatar: u.avatar || null,
-        preferences: (u.preferences as User['preferences']) ?? { sound: true, volume: 70, density: 'comfortable' },
+        passwordHash: isChosen ? passwordHash : '', salt: isChosen ? salt : '', iterations: PASSWORD_HASH_ITERATIONS,
+        avatar: safeImageData(u.avatar),
+        preferences: safeUserPreferences(u.preferences),
         lastLogin: u.lastLogin
       } as User;
     });
     restoreSettings = {
       ...targetSettings,
+      security: restoredSecurity,
       setupComplete: true,
       attachments: { ...targetSettings.attachments, ...archive.assets }
     };
@@ -1108,7 +1445,7 @@ export async function applyRestore(
         }
 
         // One item per SKU/id; remap references and avoid double-counting stock history.
-        reconcileParts(assembled, await reqAll<{ id: string; sku: string }>(tx, 'parts'));
+        reconciliation = reconcileParts(assembled, await reqAll<{ id: string; sku: string }>(tx, 'parts'));
 
         for (const [key, store] of storeMap) {
           const rows = (assembled[key] ?? []) as Record<string, unknown>[];
@@ -1118,10 +1455,10 @@ export async function applyRestore(
           const currentKeys = mode === 'merge'
             ? new Set<string>((await reqBusinessKeys(tx, store, key)))
             : new Set<string>();
-          let count = 0;
+          const imported: Record<string, unknown>[] = [];
           for (const row of rows) {
             const id = String(row.id ?? '');
-            if (!id) continue;
+            if (!id) throw new Error(`Cannot import a ${key} record without an ID.`);
             if (mode === 'merge') {
               if (currentIds.has(id)) continue;
               const table = TABLES.find((t) => t.entity === key);
@@ -1131,38 +1468,58 @@ export async function applyRestore(
               currentIds.add(id);
             }
             tx.objectStore(store).put(row);
-            count++;
+            imported.push(row);
           }
-          written[key] = count;
+          insertedRows[store] = imported;
+          written[key] = imported.length;
         }
 
         if (mode === 'clean' && restoreSettings) {
           tx.objectStore('settings').put({ key: 'app', value: restoreSettings });
-          for (const seq of (assembled.sequences ?? []) as unknown as Sequence[]) tx.objectStore('sequences').put(seq);
+          for (const seq of (assembled.sequences ?? []) as unknown as Sequence[]) {
+            if (!seq.key) throw new Error('Archive contains a numbering sequence without a key.');
+            tx.objectStore('sequences').put(seq);
+            insertedSequences.push(seq);
+          }
           for (const u of restoreUsers) tx.objectStore('users').put(u);
           written.settings = 1;
-          written.sequences = (assembled.sequences ?? []).length;
+          written.sequences = insertedSequences.length;
           written.users = restoreUsers.length;
           tx.objectStore('meta').put({ key: 'restore.at', value: Date.now() });
           tx.objectStore('meta').put({ key: 'restore.source', value: archive.manifest.businessName ?? 'archive' });
+          tx.objectStore('meta').put({ key: 'schema.version', value: SCHEMA_VERSION });
+          const importHistory = (assembled.import_history ?? []) as unknown as ImportHistoryEntry[];
+          tx.objectStore('meta').put({ key: 'import.history', value: importHistory });
+          written.import_history = importHistory.length;
+          for (const entry of snapshotEntries) {
+            tx.objectStore('meta').put({ key: safetySnapshotKey(entry.meta.id), value: entry });
+          }
+          tx.objectStore('meta').put({
+            key: SAFETY_SNAPSHOT_INDEX_KEY, value: snapshotEntries.map((entry) => entry.meta)
+          });
         }
 
         if (mode === 'merge') {
           const archiveUsers = (archive.tables.users ?? []) as unknown as Partial<User>[];
           const existing = await reqAll<User>(tx, 'users');
           const names = new Set(existing.map((u) => u.username.toLowerCase()));
+          const existingIds = new Set(existing.map((u) => u.id));
           let added = 0;
           for (const u of archiveUsers) {
-            const username = String(u.username ?? '').toLowerCase();
-            if (!username || names.has(username)) continue;
+            const username = String(u.username ?? '').trim().toLowerCase();
+            const id = String(u.id ?? '');
+            if (!username || !id || names.has(username) || existingIds.has(id)) continue;
             names.add(username);
-            tx.objectStore('users').put({
-              id: String(u.id ?? uid('usr')), createdAt: Number(u.createdAt ?? Date.now()), updatedAt: Date.now(),
+            existingIds.add(id);
+            const importedUser = {
+              id, createdAt: Number(u.createdAt ?? Date.now()), updatedAt: Date.now(),
               username, name: String(u.name ?? 'Staff'), role: u.role ?? 'Cashier', email: u.email, phone: u.phone,
-              active: false, isOwner: false, passwordHash: '', salt: '', iterations: 150_000,
-              avatar: (u.avatar as string) || null,
-              preferences: (u.preferences as User['preferences']) ?? { sound: true, volume: 70, density: 'comfortable' }
-            } as User);
+              active: false, isOwner: false, passwordHash: '', salt: '', iterations: PASSWORD_HASH_ITERATIONS,
+              avatar: safeImageData(u.avatar),
+              preferences: safeUserPreferences(u.preferences)
+            } as User;
+            tx.objectStore('users').put(importedUser);
+            insertedUsers.push(importedUser);
             added++;
           }
           written.users = added;
@@ -1171,24 +1528,101 @@ export async function applyRestore(
             const current = await reqGet<Sequence>(tx, 'sequences', seq.key);
             if (!current) {
               tx.objectStore('sequences').put(seq);
+              insertedSequences.push(seq);
               written.sequences = (written.sequences ?? 0) + 1;
             }
           }
+          const historyRec = await reqGet<MetaRecord>(tx, 'meta', 'import.history');
+          const currentHistory = Array.isArray(historyRec?.value) ? historyRec.value as ImportHistoryEntry[] : [];
+          const knownHistoryIds = new Set(currentHistory.map((entry) => entry.id));
+          const historyAdds = ((assembled.import_history ?? []) as unknown as ImportHistoryEntry[])
+            .filter((entry) => !knownHistoryIds.has(entry.id));
+          if (historyAdds.length) {
+            tx.objectStore('meta').put({ key: 'import.history', value: [...historyAdds, ...currentHistory].slice(0, 25) });
+          }
+          written.import_history = historyAdds.length;
         }
 
-        tx.objectStore('audit').put({
+        const importedAudit = {
           id: uid('aud'), createdAt: Date.now(), updatedAt: Date.now(), action: 'backup.import',
           entity: 'application', entityId: 'all',
           summary: `${mode === 'clean' ? 'Clean restore' : 'Merge restore'} from data archive created ${new Date(
             archive.manifest.createdAt).toLocaleString()} — ${Object.values(written).reduce((a, b) => a + b, 0)} records`,
           userId: options.actorId ?? options.adminUserId ?? 'system', userName: options.actorName ?? 'Administrator'
-        });
-        tx.objectStore('notifications').put({
+        };
+        const importedNotification = {
           id: uid('ntf'), createdAt: Date.now(), updatedAt: Date.now(), type: 'backup',
           title: mode === 'clean' ? 'Data archive restored' : 'Data archive merged',
           message: `${archive.manifest.counts.parts ?? 0} parts and ${archive.manifest.counts.invoices ?? 0} invoices in the archive.`,
           read: false, link: '/settings'
-        });
+        };
+        tx.objectStore('audit').put(importedAudit);
+        tx.objectStore('notifications').put(importedNotification);
+        insertedRows.audit = [...(insertedRows.audit ?? []), importedAudit];
+        insertedRows.notifications = [...(insertedRows.notifications ?? []), importedNotification];
+        // Generated audit and notification records describe the operation; they are
+        // intentionally excluded from the count of archived records restored.
+
+        const verifyStoreRows = async (store: StoreName, expected: Record<string, unknown>[], exact: boolean) => {
+          const actual = await reqAll<Record<string, unknown>>(tx, store);
+          if (exact && actual.length !== expected.length) {
+            throw new Error(`Import verification failed for ${store}: expected ${expected.length} records, found ${actual.length}.`);
+          }
+          const actualById = new Map(actual.map((row) => [String(row.id ?? ''), row]));
+          if (actualById.size !== actual.length) throw new Error(`Import verification found duplicate ${store} IDs.`);
+          for (const row of expected) {
+            const id = String(row.id ?? '');
+            const saved = actualById.get(id);
+            if (!id || !saved || !sameRecord(saved, row)) {
+              throw new Error(`Import verification failed for a ${store} record (${id || 'missing ID'}).`);
+            }
+          }
+        };
+        for (const [, store] of storeMap) {
+          await verifyStoreRows(store, insertedRows[store] ?? [], mode === 'clean');
+        }
+        const verifiedUsers = await reqAll<User>(tx, 'users');
+        const expectedUsers = mode === 'clean' ? restoreUsers : insertedUsers;
+        if (mode === 'clean' && verifiedUsers.length !== expectedUsers.length) {
+          throw new Error(`Import verification failed for user accounts: expected ${expectedUsers.length}, found ${verifiedUsers.length}.`);
+        }
+        for (const expected of expectedUsers) {
+          const saved = verifiedUsers.find((user) => user.id === expected.id);
+          if (!saved || !sameRecord(saved, expected)) throw new Error(`Import verification failed for account ${expected.username}.`);
+        }
+        const verifiedSequences = await reqAll<Sequence>(tx, 'sequences');
+        if (mode === 'clean' && verifiedSequences.length !== insertedSequences.length) {
+          throw new Error(`Import verification failed for numbering sequences: expected ${insertedSequences.length}, found ${verifiedSequences.length}.`);
+        }
+        for (const expected of insertedSequences) {
+          const saved = verifiedSequences.find((seq) => seq.key === expected.key);
+          if (!saved || !sameRecord(saved, expected)) throw new Error(`Import verification failed for sequence ${expected.key}.`);
+        }
+        if (mode === 'clean' && restoreSettings) {
+          const savedSettings = await reqGet<{ key: string; value: AppSettings }>(tx, 'settings', 'app');
+          if (!savedSettings || !sameRecord(savedSettings.value, restoreSettings)) {
+            throw new Error('Import verification failed for business settings.');
+          }
+          const savedHistory = await reqGet<MetaRecord>(tx, 'meta', 'import.history');
+          const expectedHistory = (assembled.import_history ?? []) as unknown as ImportHistoryEntry[];
+          if (!sameRecord(savedHistory?.value, expectedHistory)) throw new Error('Import verification failed for inventory import history.');
+          const savedSnapshot = await reqGet<MetaRecord>(tx, 'meta', safetySnapshotKey(safetySnapshot.id));
+          if ((savedSnapshot?.value as { data?: string } | undefined)?.data !==
+            snapshotEntries.find((entry) => entry.meta.id === safetySnapshot.id)?.data) {
+            throw new Error('Import verification failed for the safety backup.');
+          }
+          const snapshotIndex = await reqGet<MetaRecord>(tx, 'meta', SAFETY_SNAPSHOT_INDEX_KEY);
+          const snapshotMetas = snapshotIndex?.value as SafetySnapshotMeta[] | undefined;
+          if (!snapshotMetas?.some((meta) => meta.id === safetySnapshot.id)) {
+            throw new Error('Import verification failed for the safety backup index.');
+          }
+          const schemaVersion = await reqGet<MetaRecord>(tx, 'meta', 'schema.version');
+          if (schemaVersion?.value !== SCHEMA_VERSION) throw new Error('Import verification failed for the restored database schema marker.');
+          const admin = restoreUsers.find((user) => user.id === options.adminUserId);
+          if (!admin?.active || admin.role !== 'Administrator' || !admin.passwordHash || !admin.salt) {
+            throw new Error('Import verification failed for the new administrator credentials.');
+          }
+        }
       } catch (err) {
         failure = err;
         try { tx.abort(); } catch { /* already finished */ }
@@ -1196,7 +1630,14 @@ export async function applyRestore(
     })();
   });
 
-  return { mode, written, total: Object.values(written).reduce((a, b) => a + b, 0), safetySnapshot };
+  if (mode === 'clean') clearSession();
+  return {
+    mode, written, total: Object.values(written).reduce((a, b) => a + b, 0),
+    verified: true,
+    checks: ['record counts and IDs', 'relationships and nested document lines', 'inventory quantities, expenses, payments and returns', 'business settings and new administrator credential hash', 'pre-import safety backup checksum'],
+    reconciliation,
+    safetySnapshot
+  };
 }
 
 /* Small direct-IDB helpers: the restore transaction must stay alive, so these

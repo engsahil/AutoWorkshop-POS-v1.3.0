@@ -11,6 +11,7 @@ import { useApp } from '../state/AppContext';
 import { bump } from '../lib/bus';
 import { downloadCsv } from '../lib/csv';
 import { fmtDate, parseISODate, toPaisa } from '../lib/money';
+import { summariseExpenses } from '../lib/analytics';
 
 const CATEGORIES = ['Rent', 'Utilities', 'Salaries', 'Consumables', 'Transport', 'Marketing', 'Equipment', 'Other'];
 
@@ -34,8 +35,9 @@ export default function Expenses() {
     if (!term) return true;
     return tokens.every((t) => `${e.category} ${e.description} ${e.method} ${e.status} ${e.createdBy} ${(e.amountPaisa / 100).toFixed(0)}`.toLowerCase().includes(t));
   });
-  const total = rows.reduce((a, e) => a + (e.status === 'approved' ? e.amountPaisa : 0), 0);
-  const pending = rows.filter((e) => e.status === 'pending').length;
+  const expenseSummary = summariseExpenses(rows);
+  const total = expenseSummary.totalPaisa;
+  const pending = expenseSummary.records.filter((e) => e.status === 'pending').length;
 
   const save = async () => {
     if (!user) return;
@@ -84,7 +86,7 @@ export default function Expenses() {
       <div className="stat-strip" style={{ marginBottom: 12 }}>
         <div className="stat"><div className="lbl">Approved expenses</div><div className="val">{formatTotal(total, settings.profile.currency)}</div></div>
         <div className="stat"><div className="lbl">Pending approval</div><div className="val">{pending}</div></div>
-        <div className="stat"><div className="lbl">Entries in range</div><div className="val">{rows.length}</div></div>
+        <div className="stat"><div className="lbl">Entries in range</div><div className="val">{expenseSummary.recordedCount}</div></div>
       </div>
 
       <Card>

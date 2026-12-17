@@ -39,8 +39,9 @@ interface SnapshotRecord {
   data?: string;
 }
 
-const INDEX_KEY = 'safety.snapshots';
-const PREFIX = 'safety.snapshot.';
+export const SAFETY_SNAPSHOT_INDEX_KEY = 'safety.snapshots';
+export const safetySnapshotKey = (id: string) => `safety.snapshot.${id}`;
+const INDEX_KEY = SAFETY_SNAPSHOT_INDEX_KEY;
 /** Snapshots above this size keep metadata only; the app stays lightweight. */
 const MAX_INLINE_BYTES = 12 * 1024 * 1024;
 const KEEP = 3;
@@ -125,10 +126,10 @@ export async function createSafetySnapshot(reason: SnapshotReason, note?: string
   const nextIndex = [meta, ...current].filter((s, i, all) => all.findIndex((x) => x.id === s.id) === i).slice(0, KEEP);
 
   await withTx(['meta'], 'readwrite', async (tx) => {
-    await tx.put('meta', { key: `${PREFIX}${id}`, value: record } satisfies MetaRecord);
+    await tx.put('meta', { key: safetySnapshotKey(id), value: record } satisfies MetaRecord);
     await tx.put('meta', { key: INDEX_KEY, value: nextIndex } satisfies MetaRecord);
     for (const stale of current.slice(KEEP - 1)) {
-      if (!nextIndex.some((s) => s.id === stale.id)) await tx.del('meta', `${PREFIX}${stale.id}`);
+      if (!nextIndex.some((s) => s.id === stale.id)) await tx.del('meta', safetySnapshotKey(stale.id));
     }
   });
 
@@ -141,7 +142,7 @@ export async function listSafetySnapshots(): Promise<SafetySnapshotMeta[]> {
 }
 
 export async function readSafetySnapshot(id: string): Promise<{ meta: SafetySnapshotMeta; data?: string } | null> {
-  const rec = await withTx(['meta'], 'readonly', (tx) => tx.get<MetaRecord>('meta', `${PREFIX}${id}`));
+  const rec = await withTx(['meta'], 'readonly', (tx) => tx.get<MetaRecord>('meta', safetySnapshotKey(id)));
   const record = rec?.value as SnapshotRecord | undefined;
   return record ?? null;
 }

@@ -7,6 +7,7 @@ import { Button, Field, Input, PasswordField } from '../components/ui';
 import { createInitialAdmin, ValidationError, ConflictError } from '../lib/repo';
 import { passwordIssues } from '../lib/auth';
 import { DEFAULT_SETUP_ART } from '../lib/assets';
+import { LocalRestorePanel } from '../components/LocalRestorePanel';
 
 export default function Setup() {
   const { settings, login, refresh } = useApp();
@@ -127,6 +128,7 @@ export default function Setup() {
           <ShieldCheck size={12} /> Passwords are hashed locally (PBKDF2). Setup can only be completed once.
         </div>
       </form>
+      <LocalRestorePanel />
     </AuthShell>
   );
 }

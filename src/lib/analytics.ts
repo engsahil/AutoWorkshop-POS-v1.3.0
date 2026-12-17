@@ -12,7 +12,7 @@
  *  cogs            Σ cost price of parts sold − cost of parts returned
  *  grossProfit     netRevenue − cogs      (gross only: overheads are not allocated)
  */
-import type { Invoice, ReturnDoc, Service } from './types';
+import type { Expense, Invoice, ReturnDoc, Service } from './types';
 
 export interface RangeSummary {
   invoiceCount: number;
@@ -104,6 +104,49 @@ export function summarise(
     byMethod,
     refundsPaisa
   };
+}
+
+export interface ExpenseSummary {
+  /** Pending and approved, non-void records shown by the Expenses register. */
+  records: Expense[];
+  approved: Expense[];
+  recordedCount: number;
+  totalPaisa: number;
+}
+
+/**
+ * Expense-register rules shared by Reports and Expenses: pending records are
+ * visible/countable, but only approved expenses contribute to the total.
+ * IDs are unique in IndexedDB; the guard also protects callers that combine
+ * result sets and prevents an accidental double count.
+ */
+export function summariseExpenses(expenses: Expense[]): ExpenseSummary {
+  const byId = new Map<string, Expense>();
+  for (const expense of expenses) {
+    if (!expense?.id || (expense.status !== 'approved' && expense.status !== 'pending')) continue;
+    const current = byId.get(expense.id);
+    if (!current || expense.updatedAt > current.updatedAt ||
+      (expense.updatedAt === current.updatedAt && expense.status === 'approved' && current.status !== 'approved')) {
+      byId.set(expense.id, expense);
+    }
+  }
+  const records = Array.from(byId.values());
+  const approved = records.filter((expense) => expense.status === 'approved');
+  return {
+    records,
+    approved,
+    recordedCount: records.length,
+    totalPaisa: approved.reduce((total, expense) => total + expense.amountPaisa, 0)
+  };
+}
+
+/**
+ * Collections are receipts across cash, card, bank and online. This is a
+ * remaining balance, not physical drawer cash: refunds are deducted once from
+ * payment records and only approved expenses are treated as outflows.
+ */
+export function remainingBalancePaisa(collectedPaisa: number, refundsPaisa: number, approvedExpensesPaisa: number): number {
+  return Math.round(collectedPaisa) - Math.round(refundsPaisa) - Math.round(approvedExpensesPaisa);
 }
 
 export type Granularity = 'day' | 'week' | 'month';

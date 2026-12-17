@@ -17,7 +17,19 @@ import { uid } from './ids';
 import { publicUser } from './repo';
 
 const SESSION_KEY = 'servixa.session.v1';
-const ITERATIONS = 150_000;
+export const PASSWORD_HASH_ITERATIONS = 150_000;
+
+export function safeUserPreferences(value: unknown): User['preferences'] {
+  const input = value && typeof value === 'object' && !Array.isArray(value)
+    ? value as Partial<User['preferences']> : {};
+  const volume = typeof input.volume === 'number' && Number.isFinite(input.volume)
+    ? Math.min(100, Math.max(0, input.volume)) : 70;
+  return {
+    sound: input.sound !== false,
+    volume,
+    density: input.density === 'compact' ? 'compact' : 'comfortable'
+  };
+}
 
 export interface Session {
   userId: string;
@@ -31,7 +43,7 @@ export function randomSalt(): string {
   return Array.from(arr, (b) => b.toString(16).padStart(2, '0')).join('');
 }
 
-export async function hashPassword(password: string, salt: string, iterations = ITERATIONS): Promise<string> {
+export async function hashPassword(password: string, salt: string, iterations = PASSWORD_HASH_ITERATIONS): Promise<string> {
   const enc = new TextEncoder();
   const keyMaterial = await crypto.subtle.importKey('raw', enc.encode(password), 'PBKDF2', false, ['deriveBits']);
   const bits = await crypto.subtle.deriveBits(
@@ -47,6 +59,32 @@ function timingSafeEqual(a: string, b: string): boolean {
   let diff = 0;
   for (let i = 0; i < a.length; i++) diff |= a.charCodeAt(i) ^ b.charCodeAt(i);
   return diff === 0;
+}
+
+export function passwordPolicyForRestore(
+  imported: Partial<SecuritySettings> | undefined, current: SecuritySettings
+): SecuritySettings {
+  const source = imported && typeof imported === 'object' && !Array.isArray(imported) ? imported : undefined;
+  const positiveInteger = (value: unknown, fallback: number, max = Number.MAX_SAFE_INTEGER) =>
+    typeof value === 'number' && Number.isSafeInteger(value) && value >= 1 && value <= max ? value : fallback;
+  const currentMinimum = positiveInteger(current?.minPasswordLength, 8, 64);
+  const importedMinimum = positiveInteger(source?.minPasswordLength, 8, 64);
+  const currentSessionHours = positiveInteger(current?.sessionHours, 12, 72);
+  const importedSessionHours = positiveInteger(source?.sessionHours, currentSessionHours, 72);
+  const lockLimit = (value: unknown, fallback: number) =>
+    typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 && value <= 20 ? value : fallback;
+  const currentLock = lockLimit(current?.lockAfterFailures, 0);
+  const importedLock = lockLimit(source?.lockAfterFailures, currentLock);
+  const lockAfterFailures = currentLock === 0 ? importedLock
+    : importedLock === 0 ? currentLock : Math.min(currentLock, importedLock);
+
+  return {
+    minPasswordLength: Math.max(8, currentMinimum, importedMinimum),
+    sessionHours: Math.min(currentSessionHours, importedSessionHours),
+    requireUppercase: current?.requireUppercase === true || source?.requireUppercase === true,
+    requireNumber: current?.requireNumber === true || source?.requireNumber === true,
+    lockAfterFailures
+  };
 }
 
 export function passwordIssues(password: string, policy: SecuritySettings): string[] {
@@ -111,7 +149,7 @@ export async function login(username: string, password: string): Promise<LoginRe
 
   // Phase 2 — derive the hash OUTSIDE any transaction. Awaiting WebCrypto inside
   // a live IndexedDB transaction lets the transaction auto-commit.
-  const hash = await hashPassword(password, pre.user.salt, pre.user.iterations || ITERATIONS);
+  const hash = await hashPassword(password, pre.user.salt, pre.user.iterations || PASSWORD_HASH_ITERATIONS);
   if (!timingSafeEqual(hash, pre.user.passwordHash)) {
     await withTx(['meta', 'audit'], 'readwrite', async (tx) => {
       if (settings.security.lockAfterFailures > 0) {
@@ -164,12 +202,12 @@ export async function changePassword(userId: string, currentPassword: string, ne
   if (issues.length) return { ok: false, error: issues.join(' · ') };
   const user = await withTx(['users'], 'readonly', (tx) => tx.get<User>('users', userId));
   if (!user) return { ok: false, error: 'Account not found.' };
-  const currentHash = await hashPassword(currentPassword, user.salt, user.iterations || ITERATIONS);
+  const currentHash = await hashPassword(currentPassword, user.salt, user.iterations || PASSWORD_HASH_ITERATIONS);
   if (!timingSafeEqual(currentHash, user.passwordHash)) return { ok: false, error: 'Your current password is incorrect.' };
   const salt = randomSalt();
-  const passwordHash = await hashPassword(nextPassword, salt, ITERATIONS);
+  const passwordHash = await hashPassword(nextPassword, salt, PASSWORD_HASH_ITERATIONS);
   await withTx(['users', 'audit'], 'readwrite', async (tx) => {
-    await tx.put('users', { ...user, salt, passwordHash, iterations: ITERATIONS, updatedAt: Date.now() });
+    await tx.put('users', { ...user, salt, passwordHash, iterations: PASSWORD_HASH_ITERATIONS, updatedAt: Date.now() });
     await tx.put('audit', {
       id: uid('aud'), createdAt: Date.now(), updatedAt: Date.now(), action: 'user.update',
       entity: 'user', entityId: user.id, summary: `${user.name} changed their password`, userId: user.id, userName: user.name

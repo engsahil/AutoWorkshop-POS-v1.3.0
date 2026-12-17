@@ -349,22 +349,48 @@ export const DEFAULT_SETTINGS: AppSettings = {
   winter: { enabled: false }
 };
 
-export async function getSettings(): Promise<AppSettings> {
-  const rec = await dbGet<{ key: string; value: AppSettings }>('settings', 'app');
-  if (!rec) return DEFAULT_SETTINGS;
-  // Shallow-merge defaults so new fields in upgrades don't break old installs.
+function settingsObject(value: unknown): Record<string, unknown> {
+  return value && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : {};
+}
+
+function mergeSettingsSection<T extends object>(defaults: T, value: unknown): T {
+  return { ...defaults, ...settingsObject(value) } as T;
+}
+
+export function safeImageData(value: unknown, fallback: string | null | undefined = null): string | null {
+  if (value == null) return fallback ?? null;
+  if (typeof value !== 'string' || value.length > 22 * 1024 * 1024 ||
+    !/^data:image\/(?:png|jpeg|jpg|webp|svg\+xml|gif);base64,[a-z0-9+/]*={0,2}$/i.test(value)) {
+    return fallback ?? null;
+  }
+  return value;
+}
+
+/** Merge imported/older settings with current defaults without spreading malformed sections. */
+export function mergeAppSettings(value: Partial<AppSettings> | null | undefined): AppSettings {
+  const source = settingsObject(value) as Partial<AppSettings>;
+  const attachments = mergeSettingsSection(DEFAULT_SETTINGS.attachments, source.attachments);
+  attachments.logo = safeImageData(attachments.logo, DEFAULT_SETTINGS.attachments.logo);
+  attachments.loginArt = safeImageData(attachments.loginArt, DEFAULT_SETTINGS.attachments.loginArt);
+  attachments.heroArt = safeImageData(attachments.heroArt, DEFAULT_SETTINGS.attachments.heroArt);
+  attachments.setupArt = safeImageData(attachments.setupArt, DEFAULT_SETTINGS.attachments.setupArt);
   return {
     ...DEFAULT_SETTINGS,
-    ...rec.value,
-    profile: { ...DEFAULT_SETTINGS.profile, ...rec.value.profile },
-    documents: { ...DEFAULT_SETTINGS.documents, ...rec.value.documents },
-    security: { ...DEFAULT_SETTINGS.security, ...rec.value.security },
-    notifications: { ...DEFAULT_SETTINGS.notifications, ...rec.value.notifications },
-    loginCopy: { ...DEFAULT_SETTINGS.loginCopy, ...rec.value.loginCopy },
-    attachments: { ...DEFAULT_SETTINGS.attachments, ...rec.value.attachments },
-    roles: { ...DEFAULT_SETTINGS.roles, ...(rec.value.roles ?? {}) },
-    winter: { enabled: false, ...(DEFAULT_SETTINGS.winter ?? {}), ...(rec.value.winter ?? {}) }
-  };
+    ...source,
+    profile: mergeSettingsSection(DEFAULT_SETTINGS.profile, source.profile),
+    documents: mergeSettingsSection(DEFAULT_SETTINGS.documents, source.documents),
+    security: mergeSettingsSection(DEFAULT_SETTINGS.security, source.security),
+    notifications: mergeSettingsSection(DEFAULT_SETTINGS.notifications, source.notifications),
+    loginCopy: mergeSettingsSection(DEFAULT_SETTINGS.loginCopy, source.loginCopy),
+    attachments,
+    roles: mergeSettingsSection(DEFAULT_SETTINGS.roles, source.roles),
+    winter: mergeSettingsSection(DEFAULT_SETTINGS.winter ?? { enabled: false }, source.winter)
+  } as AppSettings;
+}
+
+export async function getSettings(): Promise<AppSettings> {
+  const rec = await dbGet<{ key: string; value: AppSettings }>('settings', 'app');
+  return mergeAppSettings(rec?.value);
 }
 
 export async function saveSettings(settings: AppSettings): Promise<void> {

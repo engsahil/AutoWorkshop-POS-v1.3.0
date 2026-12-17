@@ -2,9 +2,11 @@ import { describe, it, expect, beforeEach } from 'vitest';
 import { resetWorkspace, owner } from '../../test/workspace';
 import { createCustomer, createPart, createUser, createVehicle, createSupplier } from '../repo';
 import { sell } from '../transactions';
-import { buildBackup, validateBackup, importBackup, sanitizeUser } from '../backup';
-import { dbAll, dbCount, dbGet } from '../db';
-import type { Customer, Invoice, Part } from '../types';
+import { buildBackup, validateBackup, importBackup, sanitizeUser, sha256Hex } from '../backup';
+import { dbAll, dbCount, dbGet, getSettings, saveSettings } from '../db';
+import { clearSession, login, PASSWORD_HASH_ITERATIONS } from '../auth';
+import { listSafetySnapshots, readSafetySnapshot, verifySafetySnapshot } from '../migrations';
+import type { Customer, Invoice, Part, User } from '../types';
 
 beforeEach(async () => {
   await resetWorkspace();
@@ -102,6 +104,18 @@ describe('backup validation', () => {
     expect(result.issues.some((i) => /invoice customer/i.test(i.message))).toBe(true);
   });
 
+  it('returns validation errors for malformed rows without throwing', async () => {
+    const file = await buildBackup('Owner');
+    (file.data.users as unknown[])[0] = null;
+    (file.data.invoices as Invoice[])[0].totalPaisa = -1;
+    file.checksum = await sha256Hex(JSON.stringify(file.data));
+
+    const result = await validateBackup(file);
+    expect(result.ok).toBe(false);
+    expect(result.issues.some((issue) => /without an ID/.test(issue.message))).toBe(true);
+    expect(result.issues.some((issue) => /invoice record.*invalid monetary values/i.test(issue.message))).toBe(true);
+  });
+
   it('rejects a backup from a newer app version', async () => {
     const file = await buildBackup('Owner');
     file.version = 99;
@@ -120,14 +134,67 @@ describe('backup restore', () => {
     // The restoring account must exist inside the backup file.
     const admin = file.data.users.find((u) => u.role === 'Administrator');
     expect(admin?.id).toBeTruthy();
-    await importBackup(result, { adminUserId: admin!.id!, newPassword: 'Servixa#2027', actorName: 'Owner' });
+    const imported = await importBackup(result, { adminUserId: admin!.id!, newPassword: 'Servixa#2027', actorName: 'Owner' });
 
+    expect(imported.verified).toBe(true);
+    expect(imported.safetySnapshot.included).toBe(true);
+    expect((await verifySafetySnapshot(imported.safetySnapshot.id))?.ok).toBe(true);
+    expect(await listSafetySnapshots()).toEqual(expect.arrayContaining([
+      expect.objectContaining({ id: imported.safetySnapshot.id })
+    ]));
+    const savedSnapshot = await readSafetySnapshot(imported.safetySnapshot.id);
+    expect(savedSnapshot?.data).toBeTruthy();
+    expect((JSON.parse(savedSnapshot!.data!).stores as Record<string, unknown[]>).invoices).toHaveLength(1);
+    expect(await dbGet<{ key: string; value: number }>('meta', 'schema.version')).toMatchObject({ value: 3 });
     expect(await dbCount('invoices')).toBe(1);
+    const signedIn = await login(admin!.username!, 'Servixa#2027');
+    expect(signedIn.ok).toBe(true);
+    clearSession();
     expect(await dbCount('customers')).toBe(1);
     const restored = await dbAll<Customer>('customers');
     expect(restored[0].name).toBe('Ayesha Butt');
     const invoice = await dbGet<Invoice>('invoices', (await dbAll<Invoice>('invoices'))[0].id);
     expect(invoice?.number).toBe('INV-000001');
+  });
+
+  it('ignores credential fields smuggled into a JSON backup and hashes the new password locally', async () => {
+    const file = await buildBackup('Owner');
+    const admin = file.data.users.find((user) => user.role === 'Administrator');
+    expect(admin?.id).toBeTruthy();
+    Object.assign(admin!, { passwordHash: 'OldPlaintextPassword1', salt: 'attacker-salt', iterations: 1 });
+    file.checksum = await sha256Hex(JSON.stringify(file.data));
+    const validation = await validateBackup(file);
+    expect(validation.ok).toBe(true);
+
+    await importBackup(validation, { adminUserId: admin!.id!, newPassword: 'NewRestore#2026' });
+    const restored = await dbGet<User>('users', admin!.id!);
+    expect(restored?.passwordHash).not.toBe('OldPlaintextPassword1');
+    expect(restored?.salt).not.toBe('attacker-salt');
+    expect(restored?.iterations).toBe(PASSWORD_HASH_ITERATIONS);
+    expect((await login(admin!.username!, 'OldPlaintextPassword1')).ok).toBe(false);
+    expect((await login(admin!.username!, 'NewRestore#2026')).ok).toBe(true);
+    clearSession();
+  });
+
+  it('does not replace stricter current security settings with weaker backup settings', async () => {
+    const file = await buildBackup('Owner');
+    const admin = file.data.users.find((user) => user.role === 'Administrator')!;
+    const current = await getSettings();
+    await saveSettings({
+      ...current,
+      security: { minPasswordLength: 14, requireUppercase: true, requireNumber: true, sessionHours: 6, lockAfterFailures: 3 }
+    });
+    file.data.settings = {
+      ...file.data.settings,
+      security: { minPasswordLength: 8, requireUppercase: false, requireNumber: false, sessionHours: 72, lockAfterFailures: 0 }
+    };
+    file.checksum = await sha256Hex(JSON.stringify(file.data));
+    const result = await validateBackup(file);
+
+    await importBackup(result, { adminUserId: admin.id!, newPassword: 'Secure#2026Password' });
+    expect((await getSettings()).security).toMatchObject({
+      minPasswordLength: 14, requireUppercase: true, requireNumber: true, sessionHours: 6, lockAfterFailures: 3
+    });
   });
 
   it('refuses to restore with a password that breaks the rules', async () => {

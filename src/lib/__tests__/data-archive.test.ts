@@ -204,6 +204,25 @@ describe('clean restore', () => {
       .rejects.toThrow(/password/i);
     expect(await dbAll('parts')).toHaveLength(0);
   });
+
+  it('keeps stricter local authentication settings after a clean archive restore', async () => {
+    const parsed = await parseDataArchive(await archiveFile());
+    const current = await getSettings();
+    const strongerSecurity = {
+      minPasswordLength: 14, requireUppercase: true, requireNumber: true, sessionHours: 6, lockAfterFailures: 3
+    };
+    await saveSettings({ ...current, security: strongerSecurity });
+    parsed.settings.security = {
+      ...parsed.settings.security,
+      minPasswordLength: 8, requireUppercase: false, requireNumber: false, sessionHours: 72, lockAfterFailures: 0
+    };
+    const admin = parsed.tables.users.find((user) => user.role === 'Administrator')!;
+    const plan = planRestore(parsed, 'clean', await readCurrentIndex());
+    await applyRestore(parsed, plan, {
+      mode: 'clean', adminUserId: String(admin.id), newPassword: 'Secure#2026Password', actorName: 'Owner'
+    });
+    expect((await getSettings()).security).toMatchObject(strongerSecurity);
+  });
 });
 
 describe('merge restore', () => {
@@ -217,6 +236,12 @@ describe('merge restore', () => {
     const plan1 = planRestore(first, 'merge', await readCurrentIndex());
     const res1 = await applyRestore(first, plan1, { mode: 'merge', actorName: 'Owner' });
     expect(res1.total).toBe(0);
+    const userPlan = plan1.entities.find((entity) => entity.entity === 'users')!;
+    expect(userPlan.willAdd).toBe(0);
+    expect(userPlan.willSkip).toBe(1);
+    const sequencePlan = plan1.entities.find((entity) => entity.entity === 'sequences')!;
+    expect(sequencePlan.willAdd).toBe(0);
+    expect(sequencePlan.willSkip).toBe(sequencePlan.inArchive);
 
     const firstPlanRow = plan1.entities.find((e) => e.entity === 'parts')!;
     expect(firstPlanRow.willAdd).toBe(0);
