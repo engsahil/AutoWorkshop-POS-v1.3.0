@@ -31,6 +31,18 @@ was issued in, and subtracting it from a sale that happened earlier would missta
 | Refunds | Σ non-void **refund payments** dated in the period. Reported separately; never netted into collected. |
 | Outstanding / receivables | Σ `invoice.duePaisa` of completed invoices in the period. It is the unpaid part of those invoices, not the customer's whole ledger. |
 
+Reports → Daily sales overview uses the label **Net revenue** for `netRevenuePaisa` (net sales less returns), matching the return-aware value without changing the shared **Net sales** definition above. Item-wise sales continues to reconcile to pre-return net sales; gross profit continues to use net revenue and return-adjusted COGS.
+
+## Expenses and remaining balance
+
+| Figure | Rule |
+| --- | --- |
+| Approved expenses | Σ expense amounts dated in the period with `status === 'approved'`. Pending entries are not deducted. |
+| Recorded expense count | Unique pending and approved expense records dated in the period. |
+| Remaining balance | Collected sale payments − actual non-void refund payments − approved expenses, all dated in the selected period. This combines cash, card, bank and online receipts; it is **not** physical drawer cash. |
+
+Credit notes affect net revenue once through returns. The remaining-balance calculation subtracts only actual refund-payment records, so a credit note is not subtracted a second time and a credit-only return does not invent a cash outflow.
+
 ## Item-wise reporting
 
 For each completed invoice line:

@@ -1,10 +1,35 @@
 import { describe, it, expect, beforeEach } from 'vitest';
 import { resetWorkspace, owner } from '../../test/workspace';
 import { createInitialAdmin, createUser } from '../repo';
-import { login, logout, changePassword, readSession, clearSession, hashPassword, randomSalt } from '../auth';
+import { login, logout, changePassword, readSession, clearSession, hashPassword, randomSalt, passwordPolicyForRestore } from '../auth';
 
 beforeEach(async () => {
   await resetWorkspace();
+});
+
+describe('restore password policy', () => {
+  it('does not relax the current device policy or the minimum baseline', () => {
+    const policy = passwordPolicyForRestore(
+      { minPasswordLength: 4, requireUppercase: false, requireNumber: false, sessionHours: 72, lockAfterFailures: 0 },
+      { minPasswordLength: 12, requireUppercase: true, requireNumber: true, sessionHours: 12, lockAfterFailures: 3 }
+    );
+    expect(policy.minPasswordLength).toBe(12);
+    expect(policy.requireUppercase).toBe(true);
+    expect(policy.requireNumber).toBe(true);
+    expect(policy.sessionHours).toBe(12);
+    expect(policy.lockAfterFailures).toBe(3);
+  });
+
+  it('retains stricter security controls from the backup', () => {
+    const policy = passwordPolicyForRestore(
+      { minPasswordLength: 10, requireUppercase: true, requireNumber: true, sessionHours: 2, lockAfterFailures: 2 },
+      { minPasswordLength: 8, requireUppercase: false, requireNumber: false, sessionHours: 12, lockAfterFailures: 5 }
+    );
+    expect(policy).toMatchObject({
+      minPasswordLength: 10, requireUppercase: true, requireNumber: true,
+      sessionHours: 2, lockAfterFailures: 2
+    });
+  });
 });
 
 describe('first-run setup', () => {

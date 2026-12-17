@@ -1,6 +1,6 @@
 import { describe, it, expect, beforeEach } from 'vitest';
 import { resetWorkspace } from '../../test/workspace';
-import { getSettings, saveSettings, withTx } from '../db';
+import { getSettings, mergeAppSettings, saveSettings, withTx } from '../db';
 import { DEFAULT_SETTINGS } from '../db';
 import type { AppSettings, MetaRecord } from '../types';
 
@@ -43,6 +43,18 @@ describe('settings persistence', () => {
     const stored = await getSettings();
     expect(stored.winter).toEqual({ enabled: false });
     expect(stored.profile.name).toBe(DEFAULT_SETTINGS.profile.name);
+  });
+
+  it('normalizes malformed imported settings sections and rejects non-image artwork data', () => {
+    const imported = mergeAppSettings({
+      profile: [] as unknown as AppSettings['profile'],
+      security: 'not-settings' as unknown as AppSettings['security'],
+      attachments: { loginArt: 'data:text/html;base64,PHNjcmlwdD4=' } as unknown as AppSettings['attachments']
+    });
+
+    expect(imported.profile).toEqual(DEFAULT_SETTINGS.profile);
+    expect(imported.security).toEqual(DEFAULT_SETTINGS.security);
+    expect(imported.attachments.loginArt).toBeNull();
   });
 
   it('keeps unknown forward fields instead of dropping them silently', async () => {

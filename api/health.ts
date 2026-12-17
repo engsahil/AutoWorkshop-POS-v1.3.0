@@ -11,7 +11,7 @@ export default async function handler(): Promise<Response> {
     {
       ok: true,
       service: 'servixa',
-      version: '1.3.0',
+      version: '2.1.0',
       mode: 'local-only',
       syncConfigured: false,
       time: new Date().toISOString()

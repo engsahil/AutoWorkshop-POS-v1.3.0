@@ -14,7 +14,7 @@ const movesSum = async (id: string) => (await dbAll<StockMove>('stockMoves')).fi
 
 beforeEach(async () => { await resetWorkspace(); });
 
-describe('inventory accuracy and restore (v1.3.0)', () => {
+describe('inventory accuracy and restore (v2.1.0)', () => {
   it('spec examples + purchase + void + return', async () => {
     for (const [open, sold, rem] of [[16,16,0],[16,6,10],[12,1,11],[12,12,0]]) {
       const p = await createPart({ name: 'P'+open+sold, sku: 'S'+open+'-'+sold, pricePaisa: 100, qty: open }, owner);

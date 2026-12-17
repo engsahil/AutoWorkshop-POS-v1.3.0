@@ -1,6 +1,6 @@
 # Servixa — Auto Workshop Management POS
 
-**Version 1.3.0** · Offline-first workshop management: POS billing, job cards, inventory, purchasing,
+**Version 2.1.0** · Offline-first workshop management: POS billing, job cards, inventory, purchasing,
 returns, warranty, cash shifts, staff and reporting.
 
 Servixa runs entirely in the browser. Every record is stored in **IndexedDB on this device**; there is no
@@ -27,6 +27,7 @@ account to create on a server, no telemetry, and no data leaves the machine unle
 | **Reports / Analytics** | Daily overview, P&L, sales register, expense/purchase/return registers, item-wise sales (spare parts and services) with search/sort/CSV, revenue trend, payment mix, mechanic performance |
 | **Users & Roles** | Five roles with granular permissions, per-role matrix editing |
 | **Settings** | Business profile, documents & prefixes, appearance (logo/login artwork, optional snowman), security, notifications, data management: JSON backup, checksummed archive v2, safety copies, legacy JSON import |
+| **Login / Setup** | Local-only restore from a Servixa full JSON backup or ZIP data archive, with validation, preview, a verified safety copy and a newly set administrator password |
 
 Keyboard: `Ctrl/Cmd+K` global search · `Ctrl/Cmd+N` new record in the current module (POS sale by default) ·
 `Ctrl/Cmd+P` print · `Esc` close · `Alt+1/2/3` Dashboard / POS / Job cards.
@@ -41,11 +42,13 @@ npm run dev        # http://localhost:5173
 ```
 
 First run opens the illustrated setup screen: workshop name, owner account, currency and (optionally)
-branding. The owner account is always an administrator and cannot be disabled.
+branding. You can instead restore a supported JSON backup or ZIP data archive locally; the preview and safety-copy
+checks run before data changes, and you set a new administrator password because backups contain no passwords.
+The owner account is always an administrator and cannot be disabled.
 
 ```bash
 npm run typecheck  # tsc --noEmit
-npm test           # vitest (60 tests over money, sales, jobs, returns, shifts, backup, auth)
+npm test           # vitest unit and integration suite
 npm run build      # type-check + production bundle + PWA service worker
 npm run preview    # serve dist/ locally
 ```
@@ -202,7 +205,7 @@ Accounts are local. Passwords are stored as **PBKDF2-SHA-256** hashes with a per
 reaches the UI. Failed sign-ins are audited, with an optional lockout.
 
 This is **not** server-grade security. Anyone with access to the browser profile or the operating-system
-account can read the database, and HTTPS cannot protect a local file store. Servixa v1.3.0 is designed for
+account can read the database, and HTTPS cannot protect a local file store. Servixa v2.1.0 is designed for
 a single workshop workstation; do not treat it as multi-tenant or tamper-proof.
 
 ---

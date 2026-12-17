@@ -1,8 +1,26 @@
 # Data import — implementation report
 
-**Features:** Bulk inventory import (Inventory → Bulk import) and legacy JSON import (Settings → Data)
-**Version:** 1.1.3 · **Date:** 29 November 2026
-**Scope:** no backend, no external service, no new runtime dependency for either importer.
+**Features:** Bulk inventory import (Inventory → Bulk import), legacy JSON/SQL import (Settings → Data), and login/setup local backup restore
+**Version:** 2.1.0 · **Date:** 17 December 2026
+**Scope:** no backend, no external service, no new runtime dependency for the importers or restore flow.
+
+---
+
+## 0. Login / setup restore (new in 2.1.0)
+
+The Login and first-run Setup screens expose an optional local replacement workflow for Servixa backups. It reuses the existing validated JSON-backup and ZIP-archive restore functions; it is not a general-purpose data importer.
+
+| Input | Behaviour |
+| --- | --- |
+| Servixa full backup (`.json`) | Parsed and checked against backup format v1, checksum when present, record IDs, unique business keys and references. Older backups with missing optional collections remain supported with a warning. |
+| Servixa data archive (`.zip`) | Parsed and checked against archive format v1/v2, schema marker when present, checksums when present, CSV columns, row counts, identities and relationships. Archive v2 remains the current writer. |
+| SQL / legacy JSON / CSV / Excel / SQLite | Not accepted on Login or Setup. Legacy JSON and INSERT SQL remain in Settings → Data; CSV/XLSX are handled by Inventory → Bulk import. |
+
+The preview is shown before changes. Restore is a full replacement and requires selecting an account, entering and confirming a new administrator password, and typing `RESTORE`. Password hashes/salts are not exported by either supported backup format, are ignored if unexpected credential fields appear in an incoming JSON document, and are never used to verify an old password. The selected account receives a new local PBKDF2 hash; other staff accounts are disabled until an administrator resets their passwords. The resulting settings retain the stricter of the current device's and backup's minimum-password, uppercase/number, lockout and session requirements.
+
+Before a replacement, the app creates and verifies a checksummed local safety copy. If the complete copy cannot fit within the browser snapshot limit, restore stops before changing data. JSON and ZIP restores then write in one IndexedDB transaction and re-read records/settings/credential state before commit. The preserved safety snapshot and its index survive a clean restore; the pre-existing schema value is stamped without changing the database or backup/archive format versions. A successful clean restore clears the old session and returns to Login.
+
+Files are read in the browser only and are not uploaded. ZIP restore is bounded to 120 MiB input, 256 MiB uncompressed data and 16 MiB per restored image; malformed or duplicate ZIP entries and unsupported archive markers are refused. This local login recovery is a device-access feature, not a server authentication or remote account recovery system.
 
 ---
 

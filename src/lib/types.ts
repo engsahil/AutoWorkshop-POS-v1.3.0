@@ -1,10 +1,10 @@
 /**
- * Servixa v1.3.0 — domain types.
+ * Servixa v2.1.0 — domain types.
  * All monetary values are stored as INTEGER paisa (1 PKR = 100 paisa) to avoid
  * floating point drift. Formatting/parsing happens at the edge (money.ts).
  */
 
-export const APP_VERSION = '1.3.0';
+export const APP_VERSION = '2.1.0';
 /** IndexedDB schema version. Bump together with DB_VERSION in db.ts. */
 export const SCHEMA_VERSION = 3;
 export const BACKUP_FORMAT = 'servixa-backup';
