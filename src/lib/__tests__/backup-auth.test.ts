@@ -116,6 +116,30 @@ describe('backup validation', () => {
     expect(result.issues.some((issue) => /invoice record.*invalid monetary values/i.test(issue.message))).toBe(true);
   });
 
+  it('retains payments with a shared reference without treating them as duplicates', async () => {
+    const file = await buildBackup('Owner');
+    const payments = file.data.payments as Record<string, unknown>[];
+    payments.push({ ...payments[0], id: 'another-payment', amountPaisa: 12345 });
+    file.checksum = await sha256Hex(JSON.stringify(file.data));
+    const result = await validateBackup(file);
+    expect(result.ok).toBe(true);
+    expect(result.issues.some((i) => /repeated payment number.*review/i.test(i.message))).toBe(true);
+    const admin = file.data.users.find((u) => u.role === 'Administrator')!;
+    await importBackup(result, { adminUserId: admin.id!, newPassword: 'Servixa#2027' });
+    expect(await dbAll('payments')).toEqual(expect.arrayContaining(payments));
+    expect(await dbCount('payments')).toBe(2);
+  });
+
+  it('validates a checksummed sparse legacy backup repeatedly without changing the source', async () => {
+    const file = await buildBackup('Owner');
+    delete (file.data as Record<string, unknown>).warranty;
+    file.checksum = await sha256Hex(JSON.stringify(file.data));
+    const original = JSON.stringify(file);
+    expect((await validateBackup(file)).ok).toBe(true);
+    expect(JSON.stringify(file)).toBe(original);
+    expect((await validateBackup(file)).ok).toBe(true);
+  });
+
   it('rejects a backup from a newer app version', async () => {
     const file = await buildBackup('Owner');
     file.version = 99;
