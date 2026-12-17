@@ -72,19 +72,21 @@ export async function buildBackup(exportedBy: string): Promise<BackupFile> {
   let settings = await getSettings();
   let sequences: Sequence[] = [];
   let users: Partial<User>[] = [];
-  await withTx(['settings', 'sequences', 'users'], 'readonly', async (tx) => {
+  const counts: Record<string, number> = {};
+  const stores: Record<string, unknown[]> = {};
+  // A single readonly transaction gives the export a consistent view even if
+  // another tab is recording a sale while the backup is being made.
+  await withTx(['settings', 'sequences', 'users', ...DATA_STORES], 'readonly', async (tx) => {
     const settingsRec = await tx.get<{ key: string; value: AppSettings }>('settings', 'app');
     if (settingsRec?.value) settings = settingsRec.value;
     sequences = await tx.all<Sequence>('sequences');
     users = (await tx.all<User>('users')).map(sanitizeUser);
+    for (const store of DATA_STORES) {
+      const rows = await tx.all<unknown>(store);
+      stores[store] = rows;
+      counts[store] = rows.length;
+    }
   });
-  const counts: Record<string, number> = {};
-  const stores: Record<string, unknown[]> = {};
-  for (const store of DATA_STORES) {
-    const rows = await withTx([store], 'readonly', (tx) => tx.all<unknown>(store));
-    stores[store] = rows;
-    counts[store] = rows.length;
-  }
   counts.users = users.length;
   const data = { settings, sequences, users, ...stores } as unknown as BackupFile['data'];
   const invoices = (stores.invoices as { number: string; date: number }[]) ?? [];
@@ -144,7 +146,10 @@ export async function validateBackup(input: unknown): Promise<ValidationResult> 
   if (!input || typeof input !== 'object') {
     return { ok: false, issues: [{ level: 'error', message: 'The file is not a Servixa backup (invalid JSON structure).' }] };
   }
-  const file = input as BackupFile;
+  // Never mutate the caller's checksummed source when filling legacy defaults.
+  const source = input as BackupFile;
+  const file = { ...source, data: source.data && typeof source.data === 'object' && !Array.isArray(source.data)
+    ? { ...source.data } : source.data } as BackupFile;
   if (file.format !== BACKUP_FORMAT) issues.push({ level: 'error', message: 'This file is not a Servixa backup (unrecognised format marker).' });
   if (!Number.isInteger(file.version) || file.version < 1) issues.push({ level: 'error', message: 'Missing or invalid backup version.' });
   else if (file.version > BACKUP_VERSION) issues.push({ level: 'error', message: `Backup version ${file.version} is newer than this app supports (${BACKUP_VERSION}). Update Servixa first.` });
@@ -246,7 +251,7 @@ export async function validateBackup(input: unknown): Promise<ValidationResult> 
     ['customers', 'code', 'customer code'], ['parts', 'sku', 'part SKU'],
     ['services', 'code', 'service code'], ['labor', 'code', 'labour code'],
     ['purchases', 'number', 'purchase number'], ['invoices', 'number', 'invoice number'],
-    ['payments', 'number', 'payment number'], ['jobcards', 'number', 'job-card number'],
+    ['jobcards', 'number', 'job-card number'],
     ['returns', 'number', 'return number'], ['warranty', 'number', 'warranty number'],
     ['users', 'username', 'username']
   ] as const) {
@@ -260,6 +265,22 @@ export async function validateBackup(input: unknown): Promise<ValidationResult> 
       seen.add(value);
     }
     if (duplicate || missing) issues.push({ level: 'error', message: `Backup has ${missing} missing and ${duplicate} duplicate ${label}${duplicate === 1 ? '' : 's'}.` });
+  }
+  // A payment number is a reference, not an IndexedDB unique key. Retain all
+  // records and flag repeated references for human reconciliation; matching
+  // references alone cannot establish that two financial transactions are the same.
+  {
+    const groups = new Map<string, string[]>();
+    for (const payment of stores.payments as Record<string, unknown>[]) {
+      const number = String(payment?.number ?? '').trim().toLowerCase();
+      if (!number) continue;
+      const ids = groups.get(number) ?? [];
+      ids.push(String(payment?.id ?? '(missing ID)'));
+      groups.set(number, ids);
+    }
+    const repeated = [...groups.values()].filter((ids) => ids.length > 1);
+    if (repeated.length) issues.push({ level: 'warning', message:
+      `${repeated.length} repeated payment number group(s) (${repeated.reduce((n, ids) => n + ids.length, 0)} records). All records are retained; review them for possible duplicates before relying on totals.` });
   }
   {
     const validRoles = new Set(['Administrator', 'Manager', 'Cashier', 'Mechanic', 'Inventory Manager']);
